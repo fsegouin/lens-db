@@ -13,6 +13,13 @@ import { createRateLimit } from "@/lib/rate-limit";
 import { eq } from "drizzle-orm";
 import { normalizeSensorSize } from "@/lib/sensor-size";
 import { normalizeBodyType } from "@/lib/body-type";
+import {
+  existingSystemIds,
+  extrasAfterPrimaryChange,
+  recordMountBaseline,
+  syncLensSystems,
+} from "@/lib/lens-systems";
+import { isSystemId, parseExtraSystemIds } from "@/lib/system-ids";
 
 const editLimiter = createRateLimit("edits", 30, "3600 s"); // 30 edits per hour
 
@@ -164,6 +171,30 @@ export async function POST(request: NextRequest) {
     }
   }
 
+  // A lens's mounts live in lens_systems, not on its row. `systemIds` is the
+  // whole list of its other mounts.
+  if (type === "lens" && changes.systemIds !== undefined) {
+    const primary = (updates.systemId !== undefined ? updates.systemId : currentData.systemId) as number | null;
+    const extras = parseExtraSystemIds(changes.systemIds, primary);
+    if (!extras) {
+      return NextResponse.json({ error: "systemIds must be a list of mount ids" }, { status: 400 });
+    }
+    if ((await existingSystemIds(extras)).length !== extras.length) {
+      return NextResponse.json({ error: "One of those mounts does not exist" }, { status: 400 });
+    }
+    updates.systemIds = extras;
+  }
+
+  // system_id references systems (and a lens's trigger mirrors it into
+  // lens_systems), so a mount merged away since the editor loaded the list
+  // would fail the write with a database error.
+  if (
+    typeof updates.systemId === "number" &&
+    (!isSystemId(updates.systemId) || (await existingSystemIds([updates.systemId])).length === 0)
+  ) {
+    return NextResponse.json({ error: "That mount does not exist" }, { status: 400 });
+  }
+
   if (Object.keys(updates).length === 0) {
     return NextResponse.json({ error: "No valid changes provided" }, { status: 400 });
   }
@@ -207,7 +238,22 @@ export async function POST(request: NextRequest) {
   }
 
   // Apply the update immediately for autoconfirmed/trusted/admin users
-  await db.update(table).set(updates).where(eq(table.id, entityId));
+  const { systemIds, ...columnUpdates } = updates;
+  let mountsChanged = false;
+  if (type === "lens" && (systemIds !== undefined || columnUpdates.systemId !== undefined)) {
+    const primary = (columnUpdates.systemId !== undefined ? columnUpdates.systemId : currentData.systemId) as number | null;
+    // Both read before the row update, whose trigger adds the new primary.
+    await recordMountBaseline(entityId);
+    const extras = Array.isArray(systemIds)
+      ? (systemIds as number[])
+      : await extrasAfterPrimaryChange(entityId, currentData.systemId as number | null, primary);
+    if (Object.keys(columnUpdates).length > 0) {
+      await db.update(table).set(columnUpdates).where(eq(table.id, entityId));
+    }
+    mountsChanged = await syncLensSystems(entityId, primary, extras);
+  } else {
+    await db.update(table).set(columnUpdates).where(eq(table.id, entityId));
+  }
 
   const isAdmin = user.role === "admin";
   const isTrusted = user.role === "trusted";
@@ -227,7 +273,11 @@ export async function POST(request: NextRequest) {
   const slug = typeof currentData.slug === "string" ? currentData.slug : null;
   if (slug) {
     if (type === "lens" || type === "camera") {
-      revalidateEntity(type, slug, touchesLists(type, Object.keys(updates)) ? "lists" : "row");
+      revalidateEntity(
+        type,
+        slug,
+        mountsChanged || touchesLists(type, Object.keys(columnUpdates)) ? "lists" : "row",
+      );
     } else {
       revalidatePath(`${pathPrefixes[type]}/${slug}`);
     }

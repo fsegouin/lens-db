@@ -11,6 +11,12 @@ import {
 } from "@/db/schema";
 import { eq, and, desc, sql, count } from "drizzle-orm";
 import { revalidateEntity } from "@/lib/revalidate-entity";
+import {
+  existingSystemIds,
+  getLensSystemIds,
+  recordMountBaseline,
+  syncLensSystems,
+} from "@/lib/lens-systems";
 
 export type EntityType = "lens" | "camera" | "system" | "collection" | "series";
 
@@ -52,7 +58,21 @@ export async function snapshotEntity(
       snapshot[key] = value;
     }
   }
+  // A lens's mounts are part of what an edit can change, so the history has
+  // to record them, though they live in lens_systems rather than on the row.
+  if (entityType === "lens") snapshot.systemIds = await getLensSystemIds(entityId);
   return snapshot;
+}
+
+/**
+ * Lens mounts joined the snapshot late, and scripts still write snapshots of
+ * the row alone, so `systemIds` is compared only when both snapshots have
+ * it. Otherwise the first revision after an old one would report every
+ * lens's mounts as edited, and a script's revision would report them gone.
+ * Any other missing key still reads as null.
+ */
+function comparable(a: Record<string, unknown>, b: Record<string, unknown>, key: string): boolean {
+  return key !== "systemIds" || (Object.hasOwn(a, key) && Object.hasOwn(b, key));
 }
 
 /**
@@ -65,7 +85,7 @@ export function computeChangedFields(
   const changed: string[] = [];
   const allKeys = new Set([...Object.keys(oldData), ...Object.keys(newData)]);
   for (const key of allKeys) {
-    if (excludedFields.has(key)) continue;
+    if (excludedFields.has(key) || !comparable(oldData, newData, key)) continue;
     const a = JSON.stringify(oldData[key] ?? null);
     const b = JSON.stringify(newData[key] ?? null);
     if (a !== b) changed.push(key);
@@ -284,6 +304,7 @@ export function diffRevisions(
   ]);
   for (const key of allKeys) {
     if (excludedFields.has(key) || key === "id" || key === "createdAt") continue;
+    if (!comparable(revisionA, revisionB, key)) continue;
     const a = revisionA[key] ?? null;
     const b = revisionB[key] ?? null;
     if (JSON.stringify(a) !== JSON.stringify(b)) {
@@ -308,12 +329,23 @@ export async function revertToRevision(
   const data = target.data as Record<string, unknown>;
 
   // Remove fields that shouldn't be written back
-  const { id: _id, createdAt: _ca, protectionLevel: _pl, ...updateData } = data;
+  const { id: _id, createdAt: _ca, protectionLevel: _pl, systemIds, ...updateData } = data;
 
+  if (entityType === "lens") await recordMountBaseline(target.entityId);
   await db
     .update(table)
     .set(updateData as Record<string, unknown>)
     .where(eq(table.id, target.entityId));
+
+  // Older lens revisions did not record mounts; reverting to one leaves the
+  // mounts as they are.
+  if (entityType === "lens" && Array.isArray(systemIds)) {
+    await syncLensSystems(
+      target.entityId,
+      updateData.systemId as number | null,
+      await existingSystemIds(systemIds as number[]),
+    );
+  }
 
   // The row cache and the page would otherwise keep serving the pre-revert
   // state. A revert can change any field, so the lists are refreshed too.

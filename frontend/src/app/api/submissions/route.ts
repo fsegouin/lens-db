@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { checkBotId } from "botid/server";
 import { db } from "@/db";
-import { lenses, cameras, pendingEdits } from "@/db/schema";
+import { lenses, cameras, pendingEdits, lensSystems, systems } from "@/db/schema";
+import { and, asc, eq, ilike, inArray, isNull, or, sql } from "drizzle-orm";
 import { requireUserAPI } from "@/lib/user-auth";
 import { createRevision } from "@/lib/revisions";
 import { revalidateEntity } from "@/lib/revalidate-entity";
@@ -19,6 +20,8 @@ import {
   normalizeLensType,
   normalizeProductionStatus,
 } from "@/lib/vocabularies";
+import { buildBrandMatch } from "@/lib/search";
+import { lensKey, rankDuplicates, type PossibleDuplicate } from "@/lib/lens-duplicate-match";
 
 const submitLimiter = createRateLimit("submissions", 10, "3600 s"); // 10 submissions per hour
 
@@ -27,6 +30,53 @@ function generateSlug(name: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "");
+}
+
+/**
+ * Lenses already in the catalogue that a new lens submission may be: same
+ * brand, focal length and aperture, and a name that reads as the same lens.
+ * Most often it is the same lens on another mount, which belongs on the
+ * existing entry rather than in a second one.
+ */
+async function findPossibleDuplicates(data: Record<string, unknown>): Promise<PossibleDuplicate[]> {
+  const name = String(data.name);
+  const key = lensKey(name, data);
+  if (!key) return [];
+  const brand = typeof data.brand === "string" && data.brand.trim() ? data.brand.trim() : null;
+  const brandWord = brand ?? name.trim().split(/\s+/)[0];
+  const namePrefix = `${brandWord.replace(/[\\%_]/g, "\\$&")}%`;
+
+  const candidates = await db
+    .select({ id: lenses.id, name: lenses.name, slug: lenses.slug, brand: lenses.brand })
+    .from(lenses)
+    .where(
+      and(
+        isNull(lenses.mergedIntoId),
+        sql`abs(${lenses.focalLengthMin} - ${key.focalMin}) < 0.05`,
+        sql`abs(coalesce(${lenses.focalLengthMax}, ${lenses.focalLengthMin}) - ${key.focalMax}) < 0.05`,
+        // A row without an aperture may well be the same lens: many imported
+        // rows have no specs, and those are the ones dedupe passes miss.
+        key.aperture === null
+          ? undefined
+          : sql`(${lenses.apertureMin} is null or abs(${lenses.apertureMin} - ${key.aperture}) < 0.05)`,
+        or(buildBrandMatch(lenses.brand, brandWord), ilike(lenses.name, namePrefix)),
+      ),
+    )
+    .limit(200);
+
+  const matches = rankDuplicates({ name, brand }, candidates);
+  if (matches.length === 0) return [];
+  const mountRows = await db
+    .select({ lensId: lensSystems.lensId, name: systems.name })
+    .from(lensSystems)
+    .innerJoin(systems, eq(lensSystems.systemId, systems.id))
+    .where(inArray(lensSystems.lensId, matches.map((m) => m.id)))
+    .orderBy(asc(systems.name));
+  return matches.map((m) => ({
+    name: m.name,
+    slug: m.slug,
+    mounts: mountRows.filter((r) => r.lensId === m.id).map((r) => r.name),
+  }));
 }
 
 // Allowed fields for new submissions (subset of editable fields)
@@ -84,10 +134,12 @@ export async function POST(request: NextRequest) {
   }
 
   const body = await request.json();
-  const { entityType, data, summary } = body as {
+  const { entityType, data, summary, notDuplicate } = body as {
     entityType: string;
     data: Record<string, unknown>;
     summary: string;
+    /** The submitter saw the possible duplicates and says this lens is none of them. */
+    notDuplicate?: boolean;
   };
 
   if (entityType !== "lens" && entityType !== "camera") {
@@ -153,6 +205,17 @@ export async function POST(request: NextRequest) {
   }
 
   entityData.name = name.trim();
+
+  if (entityType === "lens" && notDuplicate !== true) {
+    const possibleDuplicates = await findPossibleDuplicates(entityData);
+    if (possibleDuplicates.length > 0) {
+      return NextResponse.json(
+        { error: "This lens may already be in the catalogue", possibleDuplicates },
+        { status: 409 },
+      );
+    }
+  }
+
   const slug = generateSlug(name.trim());
   entityData.slug = slug;
 

@@ -86,6 +86,12 @@ export async function POST(
     if (result.reason === "missing_name") {
       return NextResponse.json({ error: "New entity must have a name" }, { status: 400 });
     }
+    if (result.reason === "stale_system") {
+      return NextResponse.json(
+        { error: "The mount this edit names has since been merged away. Reject it, or edit the entry directly." },
+        { status: 409 },
+      );
+    }
     return NextResponse.json({ error: "No valid changes in this edit" }, { status: 400 });
   }
 

@@ -16,6 +16,13 @@ import { normalizeControlledValue } from "@/lib/controlled-value";
 import { normalizeSensorSize } from "@/lib/sensor-size";
 import { normalizeBodyType } from "@/lib/body-type";
 import { inferCameraBrand } from "@/lib/camera-brand-infer";
+import {
+  existingSystemIds,
+  extrasAfterPrimaryChange,
+  recordMountBaseline,
+  syncLensSystems,
+} from "@/lib/lens-systems";
+import { isSystemId, parseExtraSystemIds } from "@/lib/system-ids";
 import { sendEditApprovedEmail, sendEditRejectedEmail } from "@/lib/email";
 import { users } from "@/db/schema";
 import { eq } from "drizzle-orm";
@@ -175,6 +182,7 @@ export async function applyPendingEditApproval(
       "yearIntroduced", "yearDiscontinued",
       "isZoom", "isMacro", "isPrime", "hasStabilization", "hasAutofocus",
       "coverage",
+      "systemIds",
     ],
     camera: [
       "name", "url", "description", "alias",
@@ -233,7 +241,15 @@ export async function applyPendingEditApproval(
     }
   }
 
-  if (Object.keys(changes).length === 0) {
+  // The lens's other mounts go to lens_systems once the row is written, not
+  // onto the row itself.
+  let proposedMounts: number[] | null = null;
+  if (entityType === "lens" && "systemIds" in changes) {
+    proposedMounts = parseExtraSystemIds(changes.systemIds, null);
+    delete changes.systemIds;
+  }
+
+  if (Object.keys(changes).length === 0 && proposedMounts === null) {
     return { ok: false, reason: "no_valid_changes" };
   }
 
@@ -277,30 +293,31 @@ export async function applyPendingEditApproval(
     }
   }
 
+  /*
+   * A mount that has since been merged away.
+   *
+   * Edits queued before a mount consolidation still name the id they were
+   * written with, and the trigger that mirrors lenses.system_id into
+   * lens_systems fails its foreign key on insert or update. That surfaced as
+   * "failed query: insert into lenses", which points at the wrong table and
+   * gives an admin nothing to act on.
+   */
+  if (typeof changes.systemId === "number") {
+    if (!isSystemId(changes.systemId)) return { ok: false, reason: "stale_system" };
+    const [system] = await db
+      .select({ id: systems.id })
+      .from(systems)
+      .where(eq(systems.id, changes.systemId))
+      .limit(1);
+    if (!system) return { ok: false, reason: "stale_system" };
+  }
+
   let targetEntityId: number;
 
   if (isNewEntity) {
     // Create a new entity
     if (!changes.name) {
       return { ok: false, reason: "missing_name" };
-    }
-
-    /*
-     * A mount that has since been merged away.
-     *
-     * Edits queued before a mount consolidation still name the id they were
-     * written with, and the trigger that mirrors lenses.system_id into
-     * lens_systems fails its foreign key on insert. That surfaced as "failed
-     * query: insert into lenses", which points at the wrong table and gives an
-     * admin nothing to act on.
-     */
-    if (typeof changes.systemId === "number") {
-      const [system] = await db
-        .select({ id: systems.id })
-        .from(systems)
-        .where(eq(systems.id, changes.systemId))
-        .limit(1);
-      if (!system) return { ok: false, reason: "stale_system" };
     }
 
     const insertData: Record<string, unknown> = { ...changes };
@@ -346,9 +363,46 @@ export async function applyPendingEditApproval(
       return { ok: false, reason: "entity_missing" };
     }
 
+    // A new primary mount without a list of the others keeps them and drops
+    // the old primary, as a direct edit does. Worked out now rather than when
+    // the edit was queued, so mounts added meanwhile are not undone.
+    if (entityType === "lens" && (proposedMounts !== null || "systemId" in changes)) {
+      const [row] = await db
+        .select({ systemId: lenses.systemId })
+        .from(lenses)
+        .where(eq(lenses.id, edit.entityId))
+        .limit(1);
+      await recordMountBaseline(edit.entityId);
+      if (proposedMounts === null) {
+        proposedMounts = await extrasAfterPrimaryChange(
+          edit.entityId,
+          row?.systemId ?? null,
+          (changes.systemId as number | null) ?? null,
+        );
+      }
+    }
+
     // Apply the update
-    await db.update(table).set(changes).where(eq(table.id, edit.entityId));
+    if (Object.keys(changes).length > 0) {
+      await db.update(table).set(changes).where(eq(table.id, edit.entityId));
+    }
     targetEntityId = edit.entityId;
+  }
+
+  let mountsChanged = false;
+  if (proposedMounts !== null) {
+    // Read the primary back rather than trusting the edit: it may not have
+    // touched it. A mount merged away since the edit was queued is dropped.
+    const [row] = await db
+      .select({ systemId: lenses.systemId })
+      .from(lenses)
+      .where(eq(lenses.id, targetEntityId))
+      .limit(1);
+    mountsChanged = await syncLensSystems(
+      targetEntityId,
+      row?.systemId,
+      await existingSystemIds(proposedMounts),
+    );
   }
 
   // Create revision attributed to the original submitter
@@ -384,7 +438,10 @@ export async function applyPendingEditApproval(
   if (entity) {
     if (entityType === "lens" || entityType === "camera") {
       // A new row shows up in every list; an edit only where its fields do.
-      const scope = isNewEntity || touchesLists(entityType, Object.keys(changes)) ? "lists" : "row";
+      const scope =
+        isNewEntity || mountsChanged || touchesLists(entityType, Object.keys(changes))
+          ? "lists"
+          : "row";
       revalidateEntity(entityType, entity.slug, scope);
     } else {
       revalidatePath(`${pathPrefixes[entityType]}/${entity.slug}`);

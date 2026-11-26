@@ -35,6 +35,7 @@ const FIELD_LABEL: Record<string, string> = {
   lensType: "lens type",
   productionStatus: "production status",
   imageUrls: "images",
+  systemIds: "mounts",
 };
 
 function fieldLabel(field: string): string {

@@ -54,7 +54,7 @@ src/
 │   │   ├── ratings/route.ts    # GET/POST/DELETE: lens ratings (1-10, IP-based)
 │   │   ├── revisions/          # Revision history
 │   │   ├── search/route.ts     # GET: global search
-│   │   ├── submissions/route.ts # POST: new entity submissions
+│   │   ├── submissions/route.ts # POST: new entity submissions (a lens that may already be listed gets a 409 with possibleDuplicates unless notDuplicate is sent; matching in lib/lens-duplicate-match.ts)
 │   │   ├── systems/route.ts    # Systems lookup
 │   │   ├── views/route.ts      # POST: increment view count
 │   │   └── admin/              # Protected admin CRUD API (see Admin Portal below)
@@ -121,7 +121,7 @@ src/
 ## Database Schema
 
 Core tables: `systems`, `lenses`, `cameras`, `collections`, `lensSeries`, `tags`, `users`
-Junction tables: `lensCollections` (M:N), `lensSeriesMemberships` (M:N), `lensTags` (M:N), `lensCompatibility` (M:N with isNative flag), `lensSystems` (M:N mount availability — the source of truth for "which mounts is this lens sold in"; `lenses.systemId` is the primary mount and is always mirrored into `lensSystems` by a DB trigger, so list/filter/system-page queries read the junction table alone; admin writes go through `lib/lens-systems.ts`)
+Junction tables: `lensCollections` (M:N), `lensSeriesMemberships` (M:N), `lensTags` (M:N), `lensCompatibility` (M:N with isNative flag), `lensSystems` (M:N mount availability, the source of truth for "which mounts is this lens sold in"; `lenses.systemId` is the primary mount and is always mirrored into `lensSystems` by a DB trigger, so list/filter/system-page queries read the junction table alone; admin writes, community edits (`systemIds` on `/api/edits` and in the review queue) and reverts go through `lib/lens-systems.ts`; lens revision snapshots carry the full set as `systemIds`, compared only when both snapshots have it)
 Systems: one row per physical mount, not per camera family or per-lens variant (a lens's original mount string survives in `lenses.specs.Mount`). `systemRedirects` maps slugs of merged-away systems to their survivor; `/systems/[slug]` follows it on a miss. Merges are done with `scripts/consolidate-systems.mjs` (dry run by default).
 Camera brand: `cameras.brand` is the name the camera was sold under, in the spellings `lenses.brand` uses, so a maker's bodies and lenses share one brand. A model line that carries the maker's name folds into it (Rolleiflex is Rollei); a trade name that differs from the manufacturer stands (Zenit, not KMZ). A new camera gets its brand from its name on creation (`lib/camera-brand-infer.ts` in the admin, submission and approval paths, `inferBrand` in `scripts/import-lensdb-gaps.mjs`) and stays null when the name leads with a model line or an unknown maker, to be set on the admin form. `scripts/assign-camera-brands.mjs` filled the catalogue (name prefix checked against a model's answer, doubts sent to a person) and can be re-run for cameras it has not answered; a re-run keeps a brand already set unless `--manual` or `--only` says otherwise.
 Engagement: `lensRatings`, `cameraRatings`, `lensComparisons`, `cameraComparisons`

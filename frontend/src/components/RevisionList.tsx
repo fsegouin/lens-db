@@ -23,6 +23,9 @@ type DiffEntry = {
 function formatValue(value: unknown): string {
   if (value === null || value === undefined) return "(empty)";
   if (typeof value === "boolean") return value ? "Yes" : "No";
+  if (Array.isArray(value) && value.every((v) => typeof v === "string")) {
+    return value.length > 0 ? value.join(", ") : "(empty)";
+  }
   if (typeof value === "object") return JSON.stringify(value, null, 2);
   return String(value);
 }
@@ -45,6 +48,8 @@ const FIELD_LABELS: Record<string, string> = {
   slug: "Slug",
   description: "Description",
   brand: "Brand",
+  systemId: "Mount",
+  systemIds: "Mounts",
   url: "Source URL",
   lensType: "Lens Type",
   era: "Era",
@@ -181,7 +186,7 @@ export default function RevisionList({ revisions }: { revisions: Revision[] }) {
                   </p>
                 ) : rev.revisionNumber === 1 ? (
                   <p className="text-xs text-muted-foreground">
-                    Initial revision — no previous version to compare against.
+                    Initial revision: no previous version to compare against.
                   </p>
                 ) : (diffData[rev.id] || []).length === 0 ? (
                   <p className="text-xs text-muted-foreground">No changes found.</p>

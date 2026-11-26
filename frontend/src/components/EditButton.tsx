@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -15,12 +15,15 @@ import {
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import Link from "next/link";
+import { XIcon } from "lucide-react";
 import { trackEvent } from "@/lib/analytics";
 
 type FieldConfig = {
   name: string;
   label: string;
-  type: "text" | "number" | "textarea" | "boolean" | "select";
+  // "mounts" is a list of mount ids: the lens's mounts besides the primary
+  // one in its `systemId` field.
+  type: "text" | "number" | "textarea" | "boolean" | "select" | "mounts";
   optionsSource?: "systems";
   // A select over a fixed vocabulary, whose values are the labels themselves.
   options?: readonly string[];
@@ -40,6 +43,9 @@ export default function EditButton({
   fields: FieldConfig[];
 }) {
   const router = useRouter();
+  const pathname = usePathname();
+  // Signing in brings people back to this page with the editor open.
+  const returnHere = `?${new URLSearchParams({ next: `${pathname}#edit` })}`;
   const [open, setOpen] = useState(false);
   const [values, setValues] = useState<Record<string, unknown>>({});
   const [summary, setSummary] = useState("");
@@ -54,6 +60,14 @@ export default function EditButton({
 
   useEffect(() => {
     return () => clearTimeout(successTimerRef.current);
+  }, []);
+
+  // A link to the page with #edit opens the editor straight away: the submit
+  // form sends people here to add their mount to a lens already listed.
+  useEffect(() => {
+    if (window.location.hash === "#edit") handleOpen(true);
+    // Once, on arrival; handleOpen reads nothing that changes after mount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const needsSystems = fields.some((f) => f.optionsSource === "systems");
@@ -88,7 +102,10 @@ export default function EditButton({
     if (isOpen) {
       const init: Record<string, unknown> = {};
       for (const field of fields) {
-        init[field.name] = currentValues[field.name] ?? "";
+        init[field.name] =
+          field.type === "mounts"
+            ? [...((currentValues[field.name] as number[] | undefined) ?? [])]
+            : (currentValues[field.name] ?? "");
       }
       setValues(init);
       setSummary("");
@@ -104,9 +121,22 @@ export default function EditButton({
     return (field.options ?? []).map((o) => ({ value: o, label: o }));
   }
 
+  function mountList(value: unknown): number[] {
+    // The primary mount is always one of the lens's mounts; listing it again
+    // as an extra one would say nothing.
+    const primary = values.systemId;
+    return ((value as number[] | undefined) ?? []).filter((id) => id !== primary).sort((a, b) => a - b);
+  }
+
   function computeChanges(): Record<string, unknown> {
     const changes: Record<string, unknown> = {};
     for (const field of fields) {
+      if (field.type === "mounts") {
+        const before = [...((currentValues[field.name] as number[] | undefined) ?? [])].sort((a, b) => a - b);
+        const after = mountList(values[field.name]);
+        if (before.join(",") !== after.join(",")) changes[field.name] = after;
+        continue;
+      }
       const oldVal = currentValues[field.name];
       const newVal = values[field.name];
       // Compare as strings to handle number/null coercion
@@ -198,10 +228,10 @@ export default function EditButton({
                 </DialogDescription>
               </DialogHeader>
               <DialogFooter>
-                <Link href="/login">
+                <Link href={`/login${returnHere}`}>
                   <Button>Sign in</Button>
                 </Link>
-                <Link href="/register">
+                <Link href={`/register${returnHere}`}>
                   <Button variant="outline">Create account</Button>
                 </Link>
               </DialogFooter>
@@ -229,7 +259,15 @@ export default function EditButton({
                     <label htmlFor={`edit-field-${field.name}`} className="mb-1 block text-xs font-medium text-muted-foreground">
                       {field.label}
                     </label>
-                    {field.type === "select" ? (
+                    {field.type === "mounts" ? (
+                      <MountsInput
+                        id={`edit-field-${field.name}`}
+                        selected={(values[field.name] as number[] | undefined) ?? []}
+                        primary={values.systemId as number | null | undefined}
+                        options={getOptions(field)}
+                        onChange={(next) => setValues((v) => ({ ...v, [field.name]: next }))}
+                      />
+                    ) : field.type === "select" ? (
                       <select
                         id={`edit-field-${field.name}`}
                         value={String(values[field.name] ?? "")}
@@ -328,6 +366,76 @@ export default function EditButton({
       >
         View history
       </Link>
+    </div>
+  );
+}
+
+/**
+ * The mounts a lens was also made for, as removable chips and a select to
+ * add one. A select rather than a checkbox list because there are well over
+ * a hundred mounts.
+ */
+function MountsInput({
+  id,
+  selected,
+  primary,
+  options,
+  onChange,
+}: {
+  id: string;
+  selected: number[];
+  primary: number | null | undefined;
+  options: SelectOption[];
+  onChange: (next: number[]) => void;
+}) {
+  const nameOf = (mountId: number) =>
+    options.find((o) => o.value === mountId)?.label ?? `Mount ${mountId}`;
+  const shown = selected.filter((mountId) => mountId !== primary);
+  const addable = options.filter(
+    (o) => o.value !== primary && !selected.includes(o.value as number),
+  );
+  return (
+    <div>
+      {shown.length > 0 && (
+        <ul className="mb-2 flex flex-wrap gap-1.5">
+          {shown.map((mountId) => (
+            <li
+              key={mountId}
+              className="inline-flex items-center gap-0.5 rounded-md border border-border bg-muted py-0.5 pl-2 pr-0.5 text-sm"
+            >
+              {nameOf(mountId)}
+              <button
+                type="button"
+                aria-label={`Remove ${nameOf(mountId)}`}
+                onClick={() => onChange(selected.filter((s) => s !== mountId))}
+                className="inline-flex size-6 items-center justify-center rounded text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                <XIcon className="size-3.5" aria-hidden="true" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <select
+        id={id}
+        value=""
+        aria-describedby={`${id}-hint`}
+        onChange={(e) => {
+          if (e.target.value) onChange([...selected, Number(e.target.value)]);
+        }}
+        className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      >
+        <option value="">Add a mount…</option>
+        {addable.map((opt) => (
+          <option key={opt.value} value={opt.value}>
+            {opt.label}
+          </option>
+        ))}
+      </select>
+      <p id={`${id}-hint`} className="mt-1 text-pretty text-xs text-muted-foreground">
+        Other mounts this lens was sold for. Add them here instead of
+        submitting a new entry.
+      </p>
     </div>
   );
 }

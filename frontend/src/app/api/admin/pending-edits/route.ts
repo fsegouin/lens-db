@@ -8,10 +8,12 @@ import {
   systems,
   collections,
   lensSeries,
+  lensSystems,
 } from "@/db/schema";
 import { requireAdminAPI } from "@/lib/admin-auth";
 import { getCurrentUser } from "@/lib/user-auth";
 import { applyPendingEditApproval, notifyEditReviewed } from "@/lib/pending-edits";
+import { systemNamesById } from "@/lib/lens-systems";
 import { eq, desc, asc, inArray, sql } from "drizzle-orm";
 import { PgColumn } from "drizzle-orm/pg-core";
 
@@ -116,6 +118,24 @@ export async function GET(request: NextRequest) {
     })
   );
 
+  // A lens edit's other mounts ("systemIds") are not a column: the before
+  // value is the lens's mounts in lens_systems, less its primary.
+  const mountLensIds = items
+    .filter((i) => i.entityType === "lens" && i.entityId && "systemIds" in ((i.changes ?? {}) as object))
+    .map((i) => i.entityId);
+  const extraMounts = new Map<number, number[]>();
+  if (mountLensIds.length > 0) {
+    const rows = await db
+      .select({ lensId: lensSystems.lensId, systemId: lensSystems.systemId, primary: lenses.systemId })
+      .from(lensSystems)
+      .innerJoin(lenses, eq(lensSystems.lensId, lenses.id))
+      .where(inArray(lensSystems.lensId, mountLensIds))
+      // The proposed list is in id order, and the queue compares the two as text.
+      .orderBy(asc(lensSystems.systemId));
+    for (const id of mountLensIds) extraMounts.set(id, []);
+    for (const r of rows) if (r.systemId !== r.primary) extraMounts.get(r.lensId)!.push(r.systemId);
+  }
+
   const enriched = items.map((item) => {
     const key = `${item.entityType}:${item.entityId}`;
     const row = currentValues[key] ?? {};
@@ -124,6 +144,8 @@ export async function GET(request: NextRequest) {
       if (field === "_audit") continue;
       if (field in row) current[field] = row[field];
     }
+    const extras = item.entityType === "lens" ? extraMounts.get(item.entityId) : undefined;
+    if (extras) current.systemIds = extras;
     return {
       ...item,
       entityName: entityNames[key] || "Unknown",
@@ -132,7 +154,16 @@ export async function GET(request: NextRequest) {
     };
   });
 
+  // Mount ids, proposed or current, are shown by name.
+  const mountIds: number[] = [];
+  for (const edit of enriched) {
+    for (const values of [edit.changes as Record<string, unknown>, edit.current]) {
+      mountIds.push(...[values?.systemId, values?.systemIds].flat().filter((v): v is number => Number.isInteger(v)));
+    }
+  }
+
   return NextResponse.json({
+    systemNames: await systemNamesById(mountIds),
     pendingEdits: enriched,
     total: countResult.total,
     page,

@@ -30,7 +30,13 @@ function formatDate(date: string): string {
   });
 }
 
+const FIELD_NAMES: Record<string, string> = {
+  systemId: "Mount",
+  systemIds: "Also made for",
+};
+
 function formatFieldName(field: string): string {
+  if (FIELD_NAMES[field]) return FIELD_NAMES[field];
   return field
     .replace(/([A-Z])/g, " $1")
     .replace(/^./, (s) => s.toUpperCase())
@@ -55,6 +61,16 @@ function entityPath(type: string, slug: string): string | null {
   }
 }
 
+/** Mount fields hold ids; a reviewer reads the mount's name. */
+function formatFieldValue(field: string, value: unknown, systemNames: Record<number, string>): string {
+  const name = (v: unknown) => (typeof v === "number" ? (systemNames[v] ?? `Mount ${v}`) : v);
+  if (field === "systemId") return formatValue(name(value));
+  if (field === "systemIds" && Array.isArray(value)) {
+    return value.length === 0 ? "(none)" : value.map((v) => String(name(v))).join(", ");
+  }
+  return formatValue(value);
+}
+
 function formatValue(value: unknown): string {
   if (value === null || value === undefined || value === "") return "(empty)";
   if (typeof value === "boolean") return value ? "Yes" : "No";
@@ -76,6 +92,7 @@ export default function PendingEditsPage() {
   const router = useRouter();
   const [edits, setEdits] = useState<PendingEdit[]>([]);
   const [total, setTotal] = useState(0);
+  const [systemNames, setSystemNames] = useState<Record<number, string>>({});
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
   const [actionLoading, setActionLoading] = useState<number | null>(null);
@@ -89,6 +106,7 @@ export default function PendingEditsPage() {
       const res = await fetch(`/api/admin/pending-edits?${params}`);
       const data = await res.json();
       setEdits(data.pendingEdits ?? []);
+      setSystemNames(data.systemNames ?? {});
       setTotal(data.total ?? 0);
     } catch {
       setEdits([]);
@@ -141,10 +159,14 @@ export default function PendingEditsPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action }),
       });
-      if (res.ok) {
-        fetchData();
-        router.refresh();
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        alert(data?.error || `Could not ${action} this edit.`);
       }
+      // A failed approve can still change the queue: an edit whose entry is
+      // gone is rejected on the server.
+      fetchData();
+      if (res.ok) router.refresh();
     } finally {
       setActionLoading(null);
     }
@@ -299,13 +321,23 @@ export default function PendingEditsPage() {
                         // a column of the table has no before value to show.
                         const hasCurrent = edit.entityId !== 0 && field in (edit.current ?? {});
                         const before = hasCurrent ? edit.current[field] : undefined;
-                        const beforeText = hasCurrent ? formatValue(before) : null;
-                        const afterText = formatValue(value);
+                        const beforeText = hasCurrent ? formatFieldValue(field, before, systemNames) : null;
+                        const afterText = formatFieldValue(field, value, systemNames);
                         const unchanged = beforeText !== null && beforeText === afterText;
                         // "(empty)" is what formatValue calls a null, so a gap
-                        // being filled is not an overwrite.
+                        // being filled is not an overwrite, and neither is a
+                        // mount added to the ones a lens already has.
+                        const onlyAddsMounts =
+                          field === "systemIds" &&
+                          Array.isArray(before) &&
+                          Array.isArray(value) &&
+                          before.every((id) => value.includes(id));
                         const replacing =
-                          beforeText !== null && !unchanged && beforeText !== "(empty)";
+                          beforeText !== null &&
+                          !unchanged &&
+                          beforeText !== "(empty)" &&
+                          beforeText !== "(none)" &&
+                          !onlyAddsMounts;
                         return (
                           <tr key={field} className="border-t border-zinc-200 align-top dark:border-zinc-700">
                             <td className="w-40 py-1 pr-3 font-medium text-zinc-600 dark:text-zinc-400">

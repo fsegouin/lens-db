@@ -4,7 +4,7 @@ import { db } from "@/db";
 import { lenses, systems } from "@/db/schema";
 import { requireAdminAPI, getAdminUserFromToken } from "@/lib/admin-auth";
 import { createRevision } from "@/lib/revisions";
-import { syncLensSystems } from "@/lib/lens-systems";
+import { recordMountBaseline, syncLensSystems } from "@/lib/lens-systems";
 import { revalidateEntity, touchesLists } from "@/lib/revalidate-entity";
 import { eq } from "drizzle-orm";
 
@@ -114,6 +114,9 @@ export async function PUT(
     return NextResponse.json({ error: "Not found" }, { status: 404 });
   }
   const before = previous as Record<string, unknown>;
+  if (Array.isArray(body.systemIds) || updates.systemId !== undefined) {
+    await recordMountBaseline(previous.id);
+  }
 
   const [updated] = await db
     .update(lenses)

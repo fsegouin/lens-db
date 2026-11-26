@@ -2,11 +2,13 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
+import Link from "next/link";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { SHUTTER_CONTROLS, SHUTTER_TYPES } from "@/lib/shutter";
 import { ERA, PRODUCTION_STATUS } from "@/lib/vocabularies";
+import type { PossibleDuplicate } from "@/lib/lens-duplicate-match";
 
 type SystemOption = { id: number; name: string };
 
@@ -67,6 +69,7 @@ export default function SubmitForm({ systems }: { systems: SystemOption[] }) {
   const [summary, setSummary] = useState("");
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [duplicates, setDuplicates] = useState<PossibleDuplicate[] | null>(null);
   const [result, setResult] = useState<{
     pending: boolean;
     slug?: string;
@@ -80,15 +83,25 @@ export default function SubmitForm({ systems }: { systems: SystemOption[] }) {
     setFormData({});
     setSummary("");
     setError("");
+    setDuplicates(null);
     setResult(null);
   }
 
   function updateField(name: string, value: unknown) {
     setFormData((prev) => ({ ...prev, [name]: value }));
+    // The possible duplicates were found for the data as it was; changed
+    // data has to be checked again, so "submit it anyway" must not carry it.
+    setDuplicates(null);
   }
 
-  async function handleSubmit(e: React.FormEvent) {
+  function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    submit(false);
+  }
+
+  // notDuplicate: the submitter has seen the possible duplicates and says
+  // this lens is none of them.
+  async function submit(notDuplicate: boolean) {
     setError("");
     setSubmitting(true);
 
@@ -100,14 +113,21 @@ export default function SubmitForm({ systems }: { systems: SystemOption[] }) {
           entityType,
           data: formData,
           summary: summary.trim(),
+          notDuplicate,
         }),
       });
 
       const data = await res.json();
+      if (res.status === 409 && Array.isArray(data.possibleDuplicates)) {
+        setDuplicates(data.possibleDuplicates);
+        return;
+      }
       if (!res.ok) {
         setError(data.error || "Submission failed");
         return;
       }
+
+      setDuplicates(null);
 
       setResult({
         pending: data.pending,
@@ -315,6 +335,58 @@ export default function SubmitForm({ systems }: { systems: SystemOption[] }) {
         <p role="alert" className="text-sm font-medium text-red-600 dark:text-red-400">
           {error}
         </p>
+      )}
+
+      {duplicates && (
+        <div
+          role="status"
+          className="rounded-lg border border-amber-300 bg-amber-50/60 p-4 dark:border-amber-700/60 dark:bg-amber-950/20"
+        >
+          <h2 className="text-sm font-semibold text-amber-900 dark:text-amber-100">
+            This lens may already be listed
+          </h2>
+          <p className="mt-1 text-sm text-amber-900/90 dark:text-amber-100/90">
+            Each lens has one entry listing every mount it was made for. If
+            yours is one of these on another mount, add your mount to it
+            instead of submitting a new entry.
+          </p>
+          <ul className="mt-3 divide-y divide-amber-200 dark:divide-amber-800/60">
+            {duplicates.map((d) => (
+              <li
+                key={d.slug}
+                className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 py-2 text-sm"
+              >
+                <span className="min-w-0">
+                  <Link
+                    href={`/lenses/${d.slug}`}
+                    className="font-medium text-zinc-900 underline-offset-2 hover:underline dark:text-zinc-100"
+                  >
+                    {d.name}
+                  </Link>
+                  {d.mounts.length > 0 && (
+                    <span className="text-zinc-600 dark:text-zinc-400"> ({d.mounts.join(", ")})</span>
+                  )}
+                </span>
+                <Link
+                  href={`/lenses/${d.slug}#edit`}
+                  className="inline-flex min-h-6 shrink-0 items-center font-medium text-amber-900 underline underline-offset-2 dark:text-amber-100"
+                >
+                  Add your mount
+                </Link>
+              </li>
+            ))}
+          </ul>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="mt-3"
+            disabled={submitting}
+            onClick={() => submit(true)}
+          >
+            It&apos;s a different lens, submit it
+          </Button>
+        </div>
       )}
 
       <Button type="submit" disabled={submitting}>
