@@ -177,7 +177,7 @@ export function SearchDropdown({
           );
         })}
 
-      {hasResults && (
+      {(hasResults || (!loading && !results)) && (
         <Link
           href={`/search?q=${encodeURIComponent(query.trim())}`}
           onClick={() => {

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import Form from "next/form";
 import { Search } from "lucide-react";
 import { SearchDropdown, useSearchTypeahead } from "@/components/search-typeahead";
@@ -19,6 +19,16 @@ export default function HomeSearch() {
   const inputRef = useRef<HTMLInputElement>(null);
   const showDropdown = open && shouldShowDropdown;
 
+  // Text typed before hydration fired no change or focus event here, so the
+  // dropdown, the only clickable way to search, has to be told about it.
+  const catchUp = useEffectEvent(() => {
+    const input = inputRef.current;
+    if (!input?.value) return;
+    handleChange(input.value);
+    if (document.activeElement === input) setOpen(true);
+  });
+  useEffect(() => catchUp(), []);
+
   // A press outside closes the dropdown. Blur alone cannot decide this: Safari
   // does not focus a clicked link, so blur would close the dropdown before the
   // click on a result lands.
@@ -34,7 +44,7 @@ export default function HomeSearch() {
       ref={formRef}
       action="/search"
       role="search"
-      className="relative mx-auto flex max-w-xl items-center gap-2"
+      className="relative mx-auto max-w-xl"
       onSubmit={() => {
         const q = inputRef.current?.value.trim();
         if (q) trackEvent("search_submit", { query: q, source: "home" });
@@ -57,35 +67,27 @@ export default function HomeSearch() {
       <label htmlFor="hero-search" className="sr-only">
         Search lenses, cameras and mounts
       </label>
-      <div className="relative flex-1">
-        <Search
-          className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted-foreground"
-          aria-hidden="true"
-        />
-        <input
-          ref={inputRef}
-          id="hero-search"
-          name="q"
-          type="search"
-          // The browser's own history list would cover the dropdown.
-          autoComplete="off"
-          onFocus={() => setOpen(true)}
-          // Escape leaves the input focused, so a press on it must reopen too.
-          onClick={() => setOpen(true)}
-          onChange={(e) => {
-            handleChange(e.target.value);
-            setOpen(true);
-          }}
-          placeholder="Try “Summicron 35”, “Nikon F3” or “Micro Four Thirds”"
-          className="h-11 w-full rounded-lg border border-border bg-background pr-3 pl-9 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        />
-      </div>
-      <button
-        type="submit"
-        className="inline-flex h-11 items-center justify-center rounded-lg bg-primary px-5 text-sm font-medium text-primary-foreground transition-all hover:bg-primary/80"
-      >
-        Search
-      </button>
+      <Search
+        className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+        aria-hidden="true"
+      />
+      <input
+        ref={inputRef}
+        id="hero-search"
+        name="q"
+        type="search"
+        // The browser's own history list would cover the dropdown.
+        autoComplete="off"
+        onFocus={() => setOpen(true)}
+        // Escape leaves the input focused, so a press on it must reopen too.
+        onClick={() => setOpen(true)}
+        onChange={(e) => {
+          handleChange(e.target.value);
+          setOpen(true);
+        }}
+        placeholder="Try “Summicron 35”, “Nikon F3” or “Micro Four Thirds”"
+        className="h-11 w-full rounded-lg border border-border bg-background pr-3 pl-9 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      />
 
       {showDropdown && (
         <SearchDropdown

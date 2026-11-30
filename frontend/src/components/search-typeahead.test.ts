@@ -36,3 +36,25 @@ test("the search page takes the first of repeated q parameters", () => {
 test("pressing the focused home search input reopens its dropdown", () => {
   assert.ok(read("./HomeSearch.tsx").includes("onClick={() => setOpen(true)}"));
 });
+
+// Hydration keeps early text but fires no change event for it.
+test("text typed before hydration reaches the home search dropdown", () => {
+  const home = read("./HomeSearch.tsx");
+  assert.match(
+    home,
+    /handleChange\(input\.value\);\s*if \(document\.activeElement === input\) setOpen\(true\);/
+  );
+  assert.ok(home.includes("useEffect(() => catchUp(), []);"));
+});
+
+test("a failed search still links to the search page", () => {
+  assert.match(
+    typeahead,
+    /\{\(hasResults \|\| \(!loading && !results\)\) && \(\s*<Link\s+href=\{`\/search\?q=/
+  );
+});
+
+test("the search page does not report a failed search as no results", () => {
+  assert.match(searchPage, /catch \{\s*searchFailed = true;/);
+  assert.match(searchPage, /\{searchFailed \? \([\s\S]*?\) : \(\s*<>No results found for/);
+});

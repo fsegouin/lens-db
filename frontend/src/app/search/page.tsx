@@ -98,6 +98,7 @@ export default async function SearchPage({
   let systemResults: (typeof systems.$inferSelect)[] = [];
   let collectionResults: { id: number; name: string; slug: string }[] = [];
   let seriesResults: { id: number; name: string; slug: string }[] = [];
+  let searchFailed = false;
 
   if (query && query.length >= 2) {
     try {
@@ -108,7 +109,7 @@ export default async function SearchPage({
       collectionResults = results.collectionResults;
       seriesResults = results.seriesResults;
     } catch {
-      // DB not connected
+      searchFailed = true;
     }
   }
 
@@ -127,7 +128,13 @@ export default async function SearchPage({
       <SearchInput defaultValue={query} />
 
       {query && !hasResults && (
-        <p className="text-center text-muted-foreground">No results found for &ldquo;{query}&rdquo;</p>
+        <p className="text-center text-balance text-muted-foreground">
+          {searchFailed ? (
+            "Search is not working right now. Please try again."
+          ) : (
+            <>No results found for &ldquo;{query}&rdquo;</>
+          )}
+        </p>
       )}
 
       {systemResults.length > 0 && (
