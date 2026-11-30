@@ -1,6 +1,7 @@
 import { revalidatePath, revalidateTag } from "next/cache";
-import { db } from "@/db";
+import { db, type Database } from "@/db";
 import {
+  dpreviewLensCandidates,
   lenses,
   lensSystems,
   lensVersionGroups,
@@ -8,7 +9,8 @@ import {
   systems,
   users,
 } from "@/db/schema";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
+import { recordMountBaseline } from "@/lib/lens-systems";
 import { fetchAndUpload, objectExists, publicUrlFor } from "@/lib/r2-upload";
 import { createRevision } from "@/lib/revisions";
 import {
@@ -17,6 +19,7 @@ import {
   findAllSystemIds,
   findSystemId,
   generateSlug,
+  lensMountFields,
   mapDpreviewSpecs,
   type DpreviewCandidate,
 } from "@/lib/dpreview-import";
@@ -69,14 +72,15 @@ function mountString(candidate: DpreviewCandidate): string | undefined {
  * Record mount availability (lens_systems junction) for every mount in the
  * candidate's DPReview mount list. Returns how many new rows were added.
  */
-export async function linkLensSystems(
+async function linkLensSystems(
   lensId: number,
   candidate: DpreviewCandidate,
   allSystems: { id: number; name: string }[],
+  executor: Pick<Database, "insert">,
 ): Promise<number> {
   const systemIds = findAllSystemIds(mountString(candidate), allSystems);
   if (systemIds.length === 0) return 0;
-  const inserted = await db
+  const inserted = await executor
     .insert(lensSystems)
     .values(systemIds.map((systemId) => ({ lensId, systemId })))
     .onConflictDoNothing()
@@ -112,14 +116,13 @@ export async function uploadCandidateImages(
 
 /**
  * Queue a genuinely-new lens as a pending edit (entityId 0 = new entity) for
- * admin approval. Mount junction rows are added by syncReviewedCandidates
- * once the edit is approved (from the registry's candidateData).
+ * admin approval, with every mount DPReview lists it for.
  */
 export async function createPendingLens(candidate: DpreviewCandidate): Promise<number> {
   const changes = mapDpreviewSpecs(candidate);
 
   const allSystems = await db.select({ id: systems.id, name: systems.name }).from(systems);
-  changes.systemId = findSystemId(mountString(candidate), allSystems);
+  Object.assign(changes, lensMountFields(mountString(candidate), allSystems));
 
   changes.images = await uploadCandidateImages(candidate, "lenses");
 
@@ -209,25 +212,34 @@ export async function enrichLensFromCandidate(
     if (uploaded.length > 0) updates.images = uploaded;
   }
 
-  const mountsAdded = await linkLensSystems(lensId, candidate, allSystems);
-
+  const botUserId = await getBotUserId();
+  await recordMountBaseline(lensId);
   const fields = Object.keys(updates);
-  if (mountsAdded > 0) fields.push("mounts");
+  // All or nothing: after a partial write, a retry would find nothing left to
+  // change and never write the revision. The lens goes before its mounts, the
+  // order approvals and merges lock them in.
+  await db.transaction(async (tx) => {
+    if (fields.length > 0) {
+      await tx.update(lenses).set(updates).where(eq(lenses.id, lensId));
+    }
+    const mountsAdded = await linkLensSystems(lensId, candidate, allSystems, tx);
+    if (mountsAdded > 0) fields.push("mounts");
+    if (fields.length === 0) return;
+
+    await createRevision(
+      {
+        entityType: "lens",
+        entityId: lensId,
+        summary: `DPReview watcher: enriched from ${candidate.dpreviewUrl}`,
+        userId: botUserId,
+        autoPatrol: true,
+      },
+      tx,
+    );
+  });
   if (fields.length === 0) {
     return { enriched: false, fields: [] };
   }
-
-  if (Object.keys(updates).length > 0) {
-    await db.update(lenses).set(updates).where(eq(lenses.id, lensId));
-  }
-
-  await createRevision({
-    entityType: "lens",
-    entityId: lensId,
-    summary: `DPReview watcher: enriched from ${candidate.dpreviewUrl}`,
-    userId: await getBotUserId(),
-    autoPatrol: true,
-  });
 
   revalidatePath(`/lenses/${lens.slug}`);
   revalidateTag("lenses", "max");
@@ -258,41 +270,16 @@ export interface VersionOptions {
  * The candidate is a NEW VERSION of an existing lens (e.g. Type V vs Type IV):
  * links both into a version group, optionally labels/renames the existing lens
  * (name only — its slug is preserved), and creates the new version directly
- * with the scraped data and images. The manual CLI decision is the human gate.
+ * with the scraped data and images. Marks the candidate's registry row
+ * imported in the same transaction, and fails if it no longer awaits review.
+ * The manual CLI decision is the human gate.
  */
 export async function createLensVersion(
   existingLensId: number,
   candidate: DpreviewCandidate,
   opts: VersionOptions,
+  registryId: number,
 ): Promise<{ newLensId: number; newSlug: string; versionGroupId: number }> {
-  const [existing] = await db
-    .select()
-    .from(lenses)
-    .where(eq(lenses.id, existingLensId))
-    .limit(1);
-  if (!existing) throw new Error(`Lens ${existingLensId} not found`);
-
-  let versionGroupId = existing.versionGroupId;
-  if (!versionGroupId) {
-    const [group] = await db
-      .insert(lensVersionGroups)
-      .values({ name: candidate.name })
-      .returning({ id: lensVersionGroups.id });
-    versionGroupId = group.id;
-  }
-
-  const existingUpdates: Record<string, unknown> = { versionGroupId };
-  if (opts.existingLabel) existingUpdates.versionLabel = opts.existingLabel;
-  if (opts.renameExistingTo) existingUpdates.name = opts.renameExistingTo;
-  await db.update(lenses).set(existingUpdates).where(eq(lenses.id, existingLensId));
-  await createRevision({
-    entityType: "lens",
-    entityId: existingLensId,
-    summary: `DPReview watcher: marked as version${opts.existingLabel ? ` "${opts.existingLabel}"` : ""} of "${candidate.name}"`,
-    userId: await getBotUserId(),
-    autoPatrol: true,
-  });
-
   const changes = mapDpreviewSpecs(candidate);
   const allSystems = await db.select({ id: systems.id, name: systems.name }).from(systems);
   changes.systemId = findSystemId(mountString(candidate), allSystems);
@@ -304,22 +291,73 @@ export async function createLensVersion(
       : candidate.name;
   changes.name = newName;
   changes.slug = await uniqueLensSlug(generateSlug(newName));
-  changes.versionGroupId = versionGroupId;
   if (opts.newLabel) changes.versionLabel = opts.newLabel;
 
-  const [created] = await db
-    .insert(lenses)
-    .values(changes as typeof lenses.$inferInsert)
-    .returning({ id: lenses.id, slug: lenses.slug });
+  const botUserId = await getBotUserId();
+  // All or nothing, the registry row included: a retry while it still awaited
+  // review would create the new lens again under another slug.
+  const { existing, created, versionGroupId } = await db.transaction(async (tx) => {
+    // Read here and locked, since the uploads above can take a while: versions
+    // of one lens resolved at the same time must join the same group.
+    const [existing] = await tx
+      .select({ slug: lenses.slug, versionGroupId: lenses.versionGroupId })
+      .from(lenses)
+      .where(eq(lenses.id, existingLensId))
+      .limit(1)
+      .for("no key update");
+    if (!existing) throw new Error(`Lens ${existingLensId} not found`);
 
-  await linkLensSystems(created.id, candidate, allSystems);
+    let versionGroupId = existing.versionGroupId;
+    if (!versionGroupId) {
+      const [group] = await tx
+        .insert(lensVersionGroups)
+        .values({ name: candidate.name })
+        .returning({ id: lensVersionGroups.id });
+      versionGroupId = group.id;
+    }
 
-  await createRevision({
-    entityType: "lens",
-    entityId: created.id,
-    summary: `DPReview watcher: new version${opts.newLabel ? ` "${opts.newLabel}"` : ""} of lens #${existingLensId} (${candidate.dpreviewUrl})`,
-    userId: await getBotUserId(),
-    autoPatrol: true,
+    const existingUpdates: Record<string, unknown> = { versionGroupId };
+    if (opts.existingLabel) existingUpdates.versionLabel = opts.existingLabel;
+    if (opts.renameExistingTo) existingUpdates.name = opts.renameExistingTo;
+    await tx.update(lenses).set(existingUpdates).where(eq(lenses.id, existingLensId));
+
+    const [created] = await tx
+      .insert(lenses)
+      .values({ ...changes, versionGroupId } as typeof lenses.$inferInsert)
+      .returning({ id: lenses.id, slug: lenses.slug });
+    await linkLensSystems(created.id, candidate, allSystems, tx);
+
+    // After both lens writes: a revision locks the bot's user row, which must
+    // not be held while the insert waits on an approval of the same slug.
+    await createRevision(
+      {
+        entityType: "lens",
+        entityId: existingLensId,
+        summary: `DPReview watcher: marked as version${opts.existingLabel ? ` "${opts.existingLabel}"` : ""} of "${candidate.name}"`,
+        userId: botUserId,
+        autoPatrol: true,
+      },
+      tx,
+    );
+    await createRevision(
+      {
+        entityType: "lens",
+        entityId: created.id,
+        summary: `DPReview watcher: new version${opts.newLabel ? ` "${opts.newLabel}"` : ""} of lens #${existingLensId} (${candidate.dpreviewUrl})`,
+        userId: botUserId,
+        autoPatrol: true,
+      },
+      tx,
+    );
+
+    const settled = await tx
+      .update(dpreviewLensCandidates)
+      .set({ status: "imported", lensId: created.id })
+      .where(and(eq(dpreviewLensCandidates.id, registryId), eq(dpreviewLensCandidates.status, "review")))
+      .returning({ id: dpreviewLensCandidates.id });
+    if (settled.length === 0) throw new Error("Candidate is no longer awaiting review");
+
+    return { existing, created, versionGroupId };
   });
 
   revalidatePath(`/lenses/${existing.slug}`);

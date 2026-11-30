@@ -3,6 +3,7 @@ import { isCronAuthorized } from "@/lib/api-utils";
 import { db } from "@/db";
 import { dpreviewLensCandidates, lenses } from "@/db/schema";
 import { eq } from "drizzle-orm";
+import { currentEntryId } from "@/lib/current-entry";
 import type { DpreviewCandidate } from "@/lib/dpreview-import";
 import {
   createLensVersion,
@@ -41,7 +42,7 @@ export async function GET(request: NextRequest) {
       matchedLensYear: lenses.yearIntroduced,
     })
     .from(dpreviewLensCandidates)
-    .leftJoin(lenses, eq(dpreviewLensCandidates.lensId, lenses.id))
+    .leftJoin(lenses, eq(lenses.id, currentEntryId(lenses, dpreviewLensCandidates.lensId)))
     .where(eq(dpreviewLensCandidates.status, "review"));
 
   return NextResponse.json({ items: rows });
@@ -93,14 +94,16 @@ export async function POST(request: NextRequest) {
     renameExistingTo: optionalLabel(body?.renameExistingTo),
   };
 
-  const [row] = await db
-    .select()
+  const [found] = await db
+    .select({ row: dpreviewLensCandidates, lensId: lenses.id })
     .from(dpreviewLensCandidates)
+    .leftJoin(lenses, eq(lenses.id, currentEntryId(lenses, dpreviewLensCandidates.lensId)))
     .where(eq(dpreviewLensCandidates.dpreviewSlug, dpreviewSlug))
     .limit(1);
-  if (!row) {
+  if (!found) {
     return NextResponse.json({ error: "Unknown candidate" }, { status: 404 });
   }
+  const { row, lensId } = found;
   if (row.status !== "review") {
     return NextResponse.json(
       { error: `Candidate is not awaiting review (status: ${row.status})` },
@@ -114,30 +117,26 @@ export async function POST(request: NextRequest) {
 
   try {
     if (decision === "duplicate") {
-      if (!row.lensId) {
+      if (!lensId) {
         return NextResponse.json({ error: "No matched lens recorded" }, { status: 500 });
       }
-      const enrichment = await enrichLensFromCandidate(row.lensId, candidate);
+      const enrichment = await enrichLensFromCandidate(lensId, candidate);
       await db
         .update(dpreviewLensCandidates)
-        .set({ status: "matched" })
+        .set({ status: "matched", lensId })
         .where(eq(dpreviewLensCandidates.id, row.id));
       return NextResponse.json({
         status: "matched",
-        lensId: row.lensId,
+        lensId,
         enrichedFields: enrichment.fields,
       });
     }
 
     if (decision === "version") {
-      if (!row.lensId) {
+      if (!lensId) {
         return NextResponse.json({ error: "No matched lens recorded" }, { status: 500 });
       }
-      const result = await createLensVersion(row.lensId, candidate, versionOpts);
-      await db
-        .update(dpreviewLensCandidates)
-        .set({ status: "imported", lensId: result.newLensId })
-        .where(eq(dpreviewLensCandidates.id, row.id));
+      const result = await createLensVersion(lensId, candidate, versionOpts, row.id);
       return NextResponse.json({
         status: "version",
         newLensId: result.newLensId,

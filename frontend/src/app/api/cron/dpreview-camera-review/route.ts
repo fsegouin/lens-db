@@ -3,6 +3,7 @@ import { isCronAuthorized } from "@/lib/api-utils";
 import { db } from "@/db";
 import { cameras, dpreviewCameraCandidates } from "@/db/schema";
 import { eq } from "drizzle-orm";
+import { currentEntryId } from "@/lib/current-entry";
 import type { DpreviewCameraCandidate } from "@/lib/dpreview-camera-import";
 import {
   createPendingCamera,
@@ -40,7 +41,7 @@ export async function GET(request: NextRequest) {
       matchedCameraYear: cameras.yearIntroduced,
     })
     .from(dpreviewCameraCandidates)
-    .leftJoin(cameras, eq(dpreviewCameraCandidates.cameraId, cameras.id))
+    .leftJoin(cameras, eq(cameras.id, currentEntryId(cameras, dpreviewCameraCandidates.cameraId)))
     .where(eq(dpreviewCameraCandidates.status, "review"));
 
   return NextResponse.json({ items: rows });
@@ -75,14 +76,16 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const [row] = await db
-    .select()
+  const [found] = await db
+    .select({ row: dpreviewCameraCandidates, cameraId: cameras.id })
     .from(dpreviewCameraCandidates)
+    .leftJoin(cameras, eq(cameras.id, currentEntryId(cameras, dpreviewCameraCandidates.cameraId)))
     .where(eq(dpreviewCameraCandidates.dpreviewSlug, dpreviewSlug))
     .limit(1);
-  if (!row) {
+  if (!found) {
     return NextResponse.json({ error: "Unknown candidate" }, { status: 404 });
   }
+  const { row, cameraId } = found;
   if (row.status !== "review") {
     return NextResponse.json(
       { error: `Candidate is not awaiting review (status: ${row.status})` },
@@ -96,17 +99,17 @@ export async function POST(request: NextRequest) {
 
   try {
     if (decision === "duplicate") {
-      if (!row.cameraId) {
+      if (!cameraId) {
         return NextResponse.json({ error: "No matched camera recorded" }, { status: 500 });
       }
-      const enrichment = await enrichCameraFromCandidate(row.cameraId, candidate);
+      const enrichment = await enrichCameraFromCandidate(cameraId, candidate);
       await db
         .update(dpreviewCameraCandidates)
-        .set({ status: "matched" })
+        .set({ status: "matched", cameraId })
         .where(eq(dpreviewCameraCandidates.id, row.id));
       return NextResponse.json({
         status: "matched",
-        cameraId: row.cameraId,
+        cameraId,
         enrichedFields: enrichment.fields,
       });
     }

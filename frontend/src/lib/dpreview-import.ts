@@ -6,6 +6,7 @@
  * parsing, mount-mapping, and duplicate-detection behavior server-side.
  */
 
+import { parseExtraSystemIds } from "./system-ids.ts";
 import { normalizeCoverage, normalizeLensType } from "./vocabularies.ts";
 
 export const DPREVIEW_BOT_EMAIL = "dpreview-watcher@thelensdb.com";
@@ -170,6 +171,20 @@ export function findAllSystemIds(
     if (id !== null && !ids.includes(id)) ids.push(id);
   }
   return ids;
+}
+
+/**
+ * The mount fields of a new lens in the review queue: the first mount DPReview
+ * lists is the primary, and the others are `systemIds` ("also made for"),
+ * which approval writes to lens_systems. Left out when there are no others.
+ */
+export function lensMountFields(
+  mounts: string | null | undefined,
+  systems: { id: number; name: string }[],
+): { systemId: number | null; systemIds?: number[] } {
+  const systemId = findSystemId(mounts, systems);
+  const others = parseExtraSystemIds(findAllSystemIds(mounts, systems), systemId);
+  return others?.length ? { systemId, systemIds: others } : { systemId };
 }
 
 export function parseFocal(str: string | null | undefined): { min: number; max: number } | null {
@@ -342,6 +357,20 @@ export interface ExistingLens {
   name: string;
   slug: string;
   yearIntroduced: number | null;
+  mergedIntoId: number | null;
+}
+
+/**
+ * The entry to act on for a match. A retired entry's name and slug still
+ * identify the product, so it stays in the list, but its data belongs on the
+ * entry it was merged into. One hop is enough: a merge re-points whatever had
+ * been merged into the entry it retires.
+ */
+export function followMerge<T extends { id: number; mergedIntoId: number | null }>(
+  match: T | null,
+  existing: T[],
+): T | null {
+  return existing.find((entry) => entry.id === match?.mergedIntoId) ?? match;
 }
 
 /**

@@ -3,7 +3,7 @@ import { isCronAuthorized } from "@/lib/api-utils";
 import { db } from "@/db";
 import { cameras, dpreviewCameraCandidates, pendingEdits, systems } from "@/db/schema";
 import { and, eq, isNotNull } from "drizzle-orm";
-import { isAllowedDpreviewImageUrl } from "@/lib/dpreview-import";
+import { followMerge, isAllowedDpreviewImageUrl } from "@/lib/dpreview-import";
 import {
   candidateYear,
   findDuplicateCamera,
@@ -28,18 +28,16 @@ function isAuthorized(request: NextRequest): boolean {
 
 /**
  * Sync registry rows whose pending edit has since been reviewed:
- * approved → "imported" (resolving the created camera by slug),
- * rejected → "rejected".
- *
- * Simpler than the lens equivalent, which also has mount junction rows to
- * write on approval; a camera's mount is the scalar cameras.system_id, set
- * when the edit is applied.
+ * approved → "imported" (with the camera it was merged into, or the created
+ * one, resolved by slug), rejected → "rejected". The review itself does this;
+ * here it catches a row the review missed.
  */
 async function syncReviewedCandidates(): Promise<void> {
   const rows = await db
     .select({
       id: dpreviewCameraCandidates.id,
       editStatus: pendingEdits.status,
+      mergedIntoId: pendingEdits.entityId,
       changes: pendingEdits.changes,
     })
     .from(dpreviewCameraCandidates)
@@ -58,19 +56,17 @@ async function syncReviewedCandidates(): Promise<void> {
         .set({ status: "rejected" })
         .where(eq(dpreviewCameraCandidates.id, row.id));
     } else if (row.editStatus === "approved") {
-      const slug = (row.changes as Record<string, unknown>).slug;
-      let cameraId: number | null = null;
-      if (typeof slug === "string") {
-        const [camera] = await db
-          .select({ id: cameras.id })
-          .from(cameras)
-          .where(eq(cameras.slug, slug))
-          .limit(1);
-        cameraId = camera?.id ?? null;
-      }
+      const { slug = "" } = row.changes as { slug?: string };
+      // Looked up even when it was merged: the registry's foreign key refuses
+      // the id of a camera deleted since, which would fail every run.
+      const [camera] = await db
+        .select({ id: cameras.id })
+        .from(cameras)
+        .where(row.mergedIntoId ? eq(cameras.id, row.mergedIntoId) : eq(cameras.slug, slug))
+        .limit(1);
       await db
         .update(dpreviewCameraCandidates)
-        .set({ status: "imported", cameraId })
+        .set({ status: "imported", cameraId: camera?.id ?? null })
         .where(eq(dpreviewCameraCandidates.id, row.id));
     }
   }
@@ -181,13 +177,17 @@ export async function POST(request: NextRequest) {
         slug: cameras.slug,
         yearIntroduced: cameras.yearIntroduced,
         megapixels: cameras.megapixels,
+        mergedIntoId: cameras.mergedIntoId,
       })
       .from(cameras);
 
-    const duplicate = findDuplicateCamera(
-      candidate.name,
-      candidateYear(candidate),
-      parseMegapixels(candidate.specTable["Effective pixels"]),
+    const duplicate = followMerge(
+      findDuplicateCamera(
+        candidate.name,
+        candidateYear(candidate),
+        parseMegapixels(candidate.specTable["Effective pixels"]),
+        existing,
+      ),
       existing,
     );
 

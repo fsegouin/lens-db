@@ -5,6 +5,7 @@ import { dpreviewLensCandidates, lenses, pendingEdits, systems } from "@/db/sche
 import { and, eq, isNotNull } from "drizzle-orm";
 import {
   findDuplicate,
+  followMerge,
   isAllowedDpreviewImageUrl,
   type DpreviewCandidate,
   type ExistingLens,
@@ -14,7 +15,7 @@ import {
   judgeDuplicate,
   type DuplicateVerdict,
 } from "@/lib/dpreview-dedupe-llm";
-import { createPendingLens, enrichLensFromCandidate, linkLensSystems } from "@/lib/dpreview-pipeline";
+import { createPendingLens, enrichLensFromCandidate } from "@/lib/dpreview-pipeline";
 
 export const maxDuration = 300;
 
@@ -26,16 +27,18 @@ function isAuthorized(request: NextRequest): boolean {
 
 /**
  * Sync registry rows whose pending edit has since been reviewed:
- * approved → "imported" (resolving the created lens by slug),
- * rejected → "rejected".
+ * approved → "imported" (with the lens it was merged into, or the created one,
+ * resolved by slug), rejected → "rejected". The review itself does this; here
+ * it catches a row the review missed. It never touches the lens's mounts,
+ * which were the reviewer's to choose and may have been edited since.
  */
 async function syncReviewedCandidates(): Promise<void> {
   const rows = await db
     .select({
       id: dpreviewLensCandidates.id,
       editStatus: pendingEdits.status,
+      mergedIntoId: pendingEdits.entityId,
       changes: pendingEdits.changes,
-      candidateData: dpreviewLensCandidates.candidateData,
     })
     .from(dpreviewLensCandidates)
     .innerJoin(pendingEdits, eq(dpreviewLensCandidates.pendingEditId, pendingEdits.id))
@@ -46,8 +49,6 @@ async function syncReviewedCandidates(): Promise<void> {
       ),
     );
 
-  let allSystems: { id: number; name: string }[] | null = null;
-
   for (const row of rows) {
     if (row.editStatus === "rejected") {
       await db
@@ -55,24 +56,17 @@ async function syncReviewedCandidates(): Promise<void> {
         .set({ status: "rejected" })
         .where(eq(dpreviewLensCandidates.id, row.id));
     } else if (row.editStatus === "approved") {
-      const slug = (row.changes as Record<string, unknown>).slug;
-      let lensId: number | null = null;
-      if (typeof slug === "string") {
-        const [lens] = await db
-          .select({ id: lenses.id })
-          .from(lenses)
-          .where(eq(lenses.slug, slug))
-          .limit(1);
-        lensId = lens?.id ?? null;
-      }
-      // Record mount availability for the freshly approved lens
-      if (lensId && row.candidateData) {
-        allSystems ??= await db.select({ id: systems.id, name: systems.name }).from(systems);
-        await linkLensSystems(lensId, row.candidateData as DpreviewCandidate, allSystems);
-      }
+      const { slug = "" } = row.changes as { slug?: string };
+      // Looked up even when it was merged: the registry's foreign key refuses
+      // the id of a lens deleted since, which would fail every run.
+      const [lens] = await db
+        .select({ id: lenses.id })
+        .from(lenses)
+        .where(row.mergedIntoId ? eq(lenses.id, row.mergedIntoId) : eq(lenses.slug, slug))
+        .limit(1);
       await db
         .update(dpreviewLensCandidates)
-        .set({ status: "imported", lensId })
+        .set({ status: "imported", lensId: lens?.id ?? null })
         .where(eq(dpreviewLensCandidates.id, row.id));
     }
   }
@@ -183,10 +177,14 @@ export async function POST(request: NextRequest) {
         name: lenses.name,
         slug: lenses.slug,
         yearIntroduced: lenses.yearIntroduced,
+        mergedIntoId: lenses.mergedIntoId,
       })
       .from(lenses);
 
-    const duplicate = findDuplicate(candidate.name, candidate.year ?? null, existing);
+    const duplicate = followMerge(
+      findDuplicate(candidate.name, candidate.year ?? null, existing),
+      existing,
+    );
 
     if (duplicate) {
       const [dbLens] = await db
@@ -271,7 +269,8 @@ export async function POST(request: NextRequest) {
         name: candidate.name,
         status: "pending",
         pendingEditId,
-        // Kept so mount junction rows can be added when the edit is approved
+        // The raw scrape, kept so a queued lens can still be checked against
+        // what DPReview actually said after the product page has changed.
         candidateData: candidate,
       })
       .onConflictDoNothing();

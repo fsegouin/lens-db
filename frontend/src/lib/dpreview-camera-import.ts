@@ -147,6 +147,7 @@ export interface ExistingCamera {
   slug: string;
   yearIntroduced: number | null;
   megapixels: number | null;
+  mergedIntoId: number | null;
 }
 
 /**

@@ -31,5 +31,10 @@ export function createPool(databaseUrl: string) {
   pool.on("error", (err) => {
     console.error("[db] idle client error", err);
   });
+  // A client checked out for a transaction has no listener, so losing its
+  // connection would exit the process too. Its queries still reject.
+  pool.on("connect", (client) => {
+    client.on("error", () => {});
+  });
   return pool;
 }

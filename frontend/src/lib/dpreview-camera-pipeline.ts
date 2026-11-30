@@ -143,14 +143,21 @@ export async function enrichCameraFromCandidate(
     return { enriched: false, fields: [] };
   }
 
-  await db.update(cameras).set(updates).where(eq(cameras.id, cameraId));
-
-  await createRevision({
-    entityType: "camera",
-    entityId: cameraId,
-    summary: `DPReview watcher: enriched from ${candidate.dpreviewUrl}`,
-    userId: await getBotUserId(),
-    autoPatrol: true,
+  const botUserId = await getBotUserId();
+  // All or nothing: after a partial write, a retry would find nothing left to
+  // change and never write the revision.
+  await db.transaction(async (tx) => {
+    await tx.update(cameras).set(updates).where(eq(cameras.id, cameraId));
+    await createRevision(
+      {
+        entityType: "camera",
+        entityId: cameraId,
+        summary: `DPReview watcher: enriched from ${candidate.dpreviewUrl}`,
+        userId: botUserId,
+        autoPatrol: true,
+      },
+      tx,
+    );
   });
 
   revalidatePath(`/cameras/${camera.slug}`);
