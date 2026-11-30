@@ -54,7 +54,7 @@ src/
 │   │   ├── ratings/route.ts    # GET/POST/DELETE: lens ratings (1-10, IP-based)
 │   │   ├── revisions/          # Revision history
 │   │   ├── search/route.ts     # GET: global search
-│   │   ├── submissions/route.ts # POST: new entity submissions (a lens that may already be listed gets a 409 with possibleDuplicates unless notDuplicate is sent; matching in lib/lens-duplicate-match.ts)
+│   │   ├── submissions/route.ts # POST: new entity submissions (one that may already be listed gets a 409 with possibleDuplicates unless notDuplicateOf names every match); duplicates/ is the GET the form calls while it is filled in
 │   │   ├── systems/route.ts    # Systems lookup
 │   │   ├── views/route.ts      # POST: increment view count
 │   │   └── admin/              # Protected admin CRUD API (see Admin Portal below)
@@ -110,6 +110,7 @@ src/
     ├── price-pipeline.ts / prices.ts  # Price history + estimates
     ├── email.ts                # Resend: sendEmail + layout, verification/welcome/reset/edit-reviewed templates
     ├── email-digest.ts         # Weekly "new in the catalogue" digest (own Resend client)
+    ├── possible-duplicates.ts  # Listed entries a new lens or camera may be, for the form, /api/submissions and the review queue (rules in lens-duplicate-match.ts and camera-duplicate-match.ts; a retired camera's name leads to its survivor)
     ├── new-entities.ts         # Recently added lenses and cameras (page, feed, digest)
     ├── recent-changes.ts       # Revisions joined to entity names, per user and site-wide
     ├── r2-upload.ts            # Cloudflare R2 image uploads (sharp resize)
@@ -182,10 +183,11 @@ Because they live in Vercel rather than in this repo, this table is a copy — t
 | `/api/partner/v1/*` | GET/POST | 60/60s (per account, all calls together), 300/60s per IP before the token is checked | app | Connected apps: search, read and change a kit |
 | `/api/edits` | POST | 30/3600s (per user) | app | User-submitted edits |
 | `/api/submissions` | POST | 10/3600s | app | New entity submissions |
+| `/api/submissions/duplicates` | GET | 60/60s (per user) | app | Entries a submission may duplicate, while the form is filled in |
 | `/api/duplicates` | POST | 10/3600s | app | Flag duplicates |
 
-The `app` rows are the ones a firewall rule cannot express: `kit` and `edits` are
-keyed by account rather than by IP (the edge can read a cookie but cannot verify
+The `app` rows are the ones a firewall rule cannot express: `kit`, `edits` and
+`submissions/duplicates` are keyed by account rather than by IP (the edge can read a cookie but cannot verify
 the session HMAC, and keying them by IP would throttle a whole office as one
 person), and the hourly limits exceed the 600-second ceiling on a rule's window.
 Login and register stay in the app as well, so an IP limit at the edge is not the
@@ -269,7 +271,7 @@ Role-protected admin at `/admin/*` for CRUD management of all entities. Admins a
 | `/admin/{lenses,cameras,systems,collections,series}` | List table → `[id]/edit` form, `new` form |
 | `/admin/compatibility` | Lens-camera compatibility (composite key, custom table) |
 | `/admin/users` | User management (`[id]` detail page) |
-| `/admin/pending-edits` | Review queue for user-submitted edits |
+| `/admin/pending-edits` | Review queue for user-submitted edits. A new lens or camera that may already be listed says so, and can be merged into the existing entry in place (tick what it takes, `lib/entity-merge.ts` rules, credited to the submitter); "Approve all" leaves those for a reviewer |
 | `/admin/duplicates` | Flagged duplicate entities; `[id]` is the two-column merge review (keeper on the right, tick what to bring across; rules in `lib/entity-merge.ts`) |
 | `/admin/recent-changes` | Recent revision activity |
 
@@ -285,6 +287,7 @@ All under `/api/admin/`, session-protected (role `admin`):
 - Entity forms (`LensForm`, `CameraForm`, `SystemForm`, `CollectionForm`, `SeriesForm`) — create/edit with auto-slug generation, validation, delete with confirmation
 - `BulkLensActions` / `BulkCameraActions` — bulk operations on list pages
 - `CollectionLensManager` / `SeriesLensManager` — add/remove lenses via search
+- `MergeTable`: the field-by-field comparison shared by the duplicate merge page and the review queue's merge panel
 - `CompatibilityForm` — lens/camera typeahead search to create compatibility entries
 - `ImageUploader` — upload images to R2
 - `ReportPanel` / `EditPageWithReport` — review user-submitted edits

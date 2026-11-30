@@ -36,6 +36,12 @@ describe("lensKey", () => {
     assert.equal(lensKey("Sigma Mini-Wide", {}), null);
   });
 
+  it("ignores a number the columns cannot hold", () => {
+    assert.equal(lensKey(`Canon ${"9".repeat(40)}mm`, {}), null);
+    assert.equal(lensKey("Canon", { focalLengthMin: "1e-60" }), null);
+    assert.deepEqual(lensKey("Canon 50mm", { apertureMin: 1e39 }), { focalMin: 50, focalMax: 50, aperture: null });
+  });
+
   it("reads a focal range written with an en dash", () => {
     assert.deepEqual(lensKey("Canon EF 24–70mm f/2.8L", {}), { focalMin: 24, focalMax: 70, aperture: 2.8 });
   });

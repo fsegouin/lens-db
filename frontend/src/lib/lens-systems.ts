@@ -1,4 +1,4 @@
-import { db } from "@/db";
+import { db, type Database } from "@/db";
 import { lensSystems, systems } from "@/db/schema";
 import { asc, eq, inArray, sql } from "drizzle-orm";
 
@@ -6,22 +6,24 @@ import { asc, eq, inArray, sql } from "drizzle-orm";
  * Replace a lens's mount availability (lens_systems) with `systemIds`.
  * The primary mount (lenses.systemId) is always kept in the set; a DB
  * trigger enforces the same invariant for writes that bypass this helper.
+ * Pass the transaction as `executor` when the lens is written in one.
  */
 export async function syncLensSystems(
   lensId: number,
   primarySystemId: number | null | undefined,
   systemIds: number[],
+  executor: Pick<Database, "select" | "transaction"> = db,
 ): Promise<boolean> {
   const ids = new Set(systemIds.filter((n) => Number.isInteger(n)));
   if (primarySystemId) ids.add(primarySystemId);
   // Report whether the mounts actually changed, so an edit that only touched
   // the description does not have to clear every mount page's cache.
-  const current = await db
+  const current = await executor
     .select({ systemId: lensSystems.systemId })
     .from(lensSystems)
     .where(eq(lensSystems.lensId, lensId));
   if (current.length === ids.size && current.every((r) => ids.has(r.systemId))) return false;
-  await db.transaction(async (tx) => {
+  await executor.transaction(async (tx) => {
     await tx.delete(lensSystems).where(eq(lensSystems.lensId, lensId));
     if (ids.size > 0) {
       await tx
@@ -76,8 +78,11 @@ export async function extrasAfterPrimaryChange(
 }
 
 /** Every mount a lens is listed for, primary included, in id order. */
-export async function getLensSystemIds(lensId: number): Promise<number[]> {
-  const rows = await db
+export async function getLensSystemIds(
+  lensId: number,
+  executor: Pick<Database, "select"> = db,
+): Promise<number[]> {
+  const rows = await executor
     .select({ systemId: lensSystems.systemId })
     .from(lensSystems)
     .where(eq(lensSystems.lensId, lensId))

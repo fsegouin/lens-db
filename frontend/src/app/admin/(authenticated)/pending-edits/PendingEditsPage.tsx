@@ -3,6 +3,8 @@
 import { useState, useEffect, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
+import type { PossibleDuplicate } from "@/lib/possible-duplicates";
+import SubmissionMergePanel from "./SubmissionMergePanel";
 
 const PAGE_SIZE = 50;
 
@@ -15,6 +17,8 @@ type PendingEdit = {
   changes: Record<string, unknown>;
   /** The entity's values for the fields this edit would overwrite. */
   current: Record<string, unknown>;
+  /** Listed entries a new lens or camera may be. */
+  possibleDuplicates: PossibleDuplicate[];
   summary: string;
   userId: number;
   displayName: string | null;
@@ -97,6 +101,7 @@ export default function PendingEditsPage() {
   const [loading, setLoading] = useState(true);
   const [actionLoading, setActionLoading] = useState<number | null>(null);
   const [expandedId, setExpandedId] = useState<number | null>(null);
+  const [mergingId, setMergingId] = useState<number | null>(null);
   const [bulkProgress, setBulkProgress] = useState<number | null>(null);
 
   const fetchData = useCallback(async () => {
@@ -120,11 +125,12 @@ export default function PendingEditsPage() {
   }, [fetchData]);
 
   async function handleApproveAll() {
-    if (!confirm(`Approve ALL ${total} pending edits? This applies every queued change.`)) return;
+    if (!confirm(`Approve ALL ${total} pending edits? This applies every queued change, except new entries that may already be listed.`)) return;
     setBulkProgress(0);
     let approved = 0;
     const failed: { id: number; reason: string }[] = [];
     let afterId = 0;
+    let stopped = false;
     try {
       for (;;) {
         const res = await fetch("/api/admin/pending-edits", {
@@ -132,7 +138,10 @@ export default function PendingEditsPage() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ action: "approve_all", afterId }),
         });
-        if (!res.ok) break;
+        if (!res.ok) {
+          stopped = true;
+          break;
+        }
         const data = await res.json();
         approved += data.approved;
         failed.push(...data.failed);
@@ -140,10 +149,15 @@ export default function PendingEditsPage() {
         if (data.lastId === null) break;
         afterId = data.lastId;
       }
+    } catch {
+      stopped = true;
     } finally {
       setBulkProgress(null);
       fetchData();
       router.refresh();
+    }
+    if (stopped) {
+      alert(`Approving stopped on an error after ${approved}. Check the queue, then run it again for the rest.`);
     }
     if (failed.length > 0) {
       alert(`Approved ${approved}. ${failed.length} could not be applied and remain pending:\n` +
@@ -204,8 +218,8 @@ export default function PendingEditsPage() {
               key={edit.id}
               className="rounded-lg border border-amber-200 bg-amber-50/50 dark:border-amber-800/50 dark:bg-amber-950/20"
             >
-              <div className="flex items-start gap-3 px-3 py-2">
-                <div className="min-w-0 flex-1">
+              <div className="flex flex-col gap-2 px-3 py-2 sm:flex-row sm:items-start sm:gap-3">
+                <div className="min-w-0 sm:flex-1">
                   <div className="flex items-center gap-2 text-sm">
                     <span className="shrink-0 rounded bg-zinc-100 px-1 py-0.5 font-mono text-xs text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">
                       {edit.entityType}
@@ -249,6 +263,25 @@ export default function PendingEditsPage() {
                   <p className="mt-0.5 text-sm text-zinc-600 dark:text-zinc-400">
                     {edit.summary}
                   </p>
+                  {edit.possibleDuplicates.length > 0 && (
+                    <p className="mt-0.5 text-sm font-medium text-amber-800 dark:text-amber-300">
+                      May already be listed:{" "}
+                      {edit.possibleDuplicates.map((d, i) => (
+                        <span key={d.id}>
+                          {i > 0 && ", "}
+                          <a
+                            href={entityPath(edit.entityType, d.slug) ?? undefined}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="underline underline-offset-2"
+                          >
+                            {d.name}
+                            {d.year !== null && ` (${d.year})`}
+                          </a>
+                        </span>
+                      ))}
+                    </p>
+                  )}
                   <p className="mt-0.5 text-xs text-muted-foreground">
                     {edit.displayName || "Unknown user"} — {formatDate(edit.createdAt)}
                     {" — "}
@@ -256,7 +289,7 @@ export default function PendingEditsPage() {
                       type="button"
                       aria-expanded={expandedId === edit.id}
                       onClick={() => setExpandedId(expandedId === edit.id ? null : edit.id)}
-                      className="text-blue-600 hover:underline dark:text-blue-400"
+                      className="inline-flex items-center text-blue-600 hover:underline max-sm:min-h-9 dark:text-blue-400"
                     >
                       {expandedId === edit.id ? "Hide changes" : "Show changes"}
                     </button>
@@ -264,10 +297,24 @@ export default function PendingEditsPage() {
                 </div>
 
                 <div className="flex shrink-0 gap-1">
+                  {edit.entityId === 0 && (edit.entityType === "lens" || edit.entityType === "camera") && (
+                    <Button
+                      variant={edit.possibleDuplicates.length > 0 ? "default" : "outline"}
+                      size="xs"
+                      className="max-sm:h-9 max-sm:px-3"
+                      aria-expanded={mergingId === edit.id}
+                      aria-label={`Merge ${(edit.changes.name as string) || "new entry"} into an existing entry`}
+                      onClick={() => setMergingId(mergingId === edit.id ? null : edit.id)}
+                      disabled={actionLoading === edit.id}
+                    >
+                      Merge
+                    </Button>
+                  )}
                   <Button
                     variant="outline"
                     size="xs"
-                    aria-label={`Approve edit for ${edit.entityName || (edit.changes.name as string) || "new entry"}`}
+                    className="max-sm:h-9 max-sm:px-3"
+                    aria-label={`Approve edit for ${edit.entityId === 0 ? (edit.changes.name as string) || "new entry" : edit.entityName}`}
                     onClick={() => handleAction(edit.id, "approve")}
                     disabled={actionLoading === edit.id}
                   >
@@ -275,8 +322,9 @@ export default function PendingEditsPage() {
                   </Button>
                   <Button
                     variant="destructive"
-                    aria-label={`Reject edit for ${edit.entityName || (edit.changes.name as string) || "new entry"}`}
+                    aria-label={`Reject edit for ${edit.entityId === 0 ? (edit.changes.name as string) || "new entry" : edit.entityName}`}
                     size="xs"
+                    className="max-sm:h-9 max-sm:px-3"
                     onClick={() => {
                       if (confirm("Reject this edit?")) {
                         handleAction(edit.id, "reject");
@@ -288,6 +336,19 @@ export default function PendingEditsPage() {
                   </Button>
                 </div>
               </div>
+
+              {mergingId === edit.id && (edit.entityType === "lens" || edit.entityType === "camera") && (
+                <SubmissionMergePanel
+                  editId={edit.id}
+                  entityType={edit.entityType}
+                  candidates={edit.possibleDuplicates}
+                  onSettled={() => {
+                    setMergingId(null);
+                    fetchData();
+                    router.refresh();
+                  }}
+                />
+              )}
 
               {expandedId === edit.id && (
                 <div className="border-t border-amber-200 px-3 py-2 dark:border-amber-800/50">

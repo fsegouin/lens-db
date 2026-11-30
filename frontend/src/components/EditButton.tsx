@@ -63,7 +63,7 @@ export default function EditButton({
   }, []);
 
   // A link to the page with #edit opens the editor straight away: the submit
-  // form sends people here to add their mount to a lens already listed.
+  // form sends people here to add what they know to an entry already listed.
   useEffect(() => {
     if (window.location.hash === "#edit") handleOpen(true);
     // Once, on arrival; handleOpen reads nothing that changes after mount.

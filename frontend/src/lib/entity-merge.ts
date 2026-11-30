@@ -116,6 +116,16 @@ export function imagesOf(record: EntityRecord): ImageEntry[] {
     : [];
 }
 
+/** A name without its case, spacing or punctuation: "canonae1" for "Canon AE-1". */
+function spelling(name: string): string {
+  return name.toLowerCase().replace(/[\s\p{P}]+/gu, "");
+}
+
+/** The fields a submission fills in. One left blank says nothing about the keeper. */
+export function statedFields(changes: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(changes).filter(([, value]) => !isEmptyValue(value)));
+}
+
 /**
  * What taking a plain column from the loser would put on the keeper.
  *
@@ -124,7 +134,8 @@ export function imagesOf(record: EntityRecord): ImageEntry[] {
  * alias of its own, its name is offered instead, so a merge of "Contax 139"
  * into "Contax 139 Quartz" can keep both names searchable. If the reviewer is
  * also taking the loser's name, the keeper's own name is the one about to be
- * lost, so that is what the alias row offers.
+ * lost, so that is what the alias row offers. Another spelling of a name is
+ * not another name, and search finds it either way, so it is not offered.
  */
 export function takeValue(
   entityType: MergeEntityType,
@@ -138,8 +149,8 @@ export function takeValue(
     const nameTaken = take.includes("name") && !isEmptyValue(loser.name);
     const finalName = nameTaken ? str(loser.name) : str(keeper.name);
     const offered = nameTaken ? str(keeper.name) : str(loser.name);
-    if (offered && offered !== finalName && offered !== str(keeper.alias)) return offered;
-    return null;
+    const known = [finalName, str(keeper.alias)].map(spelling);
+    return offered && !known.includes(spelling(offered)) ? offered : null;
   }
   return loser[key];
 }
@@ -164,6 +175,11 @@ export function mergeableKeys(
 export function newImages(keeper: EntityRecord, loser: EntityRecord): ImageEntry[] {
   const have = new Set(imagesOf(keeper).map((img) => img.src));
   return imagesOf(loser).filter((img) => !have.has(img.src));
+}
+
+/** Whether taking `key` overwrites `current`. Photos are added, so they never do. */
+export function replacesValue(key: string, current: unknown): boolean {
+  return key !== IMAGES_KEY && !isEmptyValue(current);
 }
 
 /**

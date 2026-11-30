@@ -1,14 +1,14 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import Link from "next/link";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { SHUTTER_CONTROLS, SHUTTER_TYPES } from "@/lib/shutter";
 import { ERA, PRODUCTION_STATUS } from "@/lib/vocabularies";
-import type { PossibleDuplicate } from "@/lib/lens-duplicate-match";
+import type { PossibleDuplicate } from "@/lib/possible-duplicates";
+import DuplicateWarning from "./DuplicateWarning";
 
 type SystemOption = { id: number; name: string };
 
@@ -62,6 +62,24 @@ const cameraFields = [
   { name: "weightG", label: "Weight (g)", type: "number" },
 ] as const;
 
+// What tells one lens or camera from another: a change to any of these can
+// change which listed entries it may be.
+const IDENTITY_FIELDS = {
+  lens: ["name", "brand", "focalLengthMin", "focalLengthMax", "apertureMin"],
+  camera: ["name", "alias"],
+} as const;
+
+/** The identifying fields as a query string, or null until there is a name. */
+function duplicateQuery(entityType: "lens" | "camera", data: Record<string, unknown>): string | null {
+  if (String(data.name ?? "").trim().length < 2) return null;
+  const params = new URLSearchParams({ entityType });
+  for (const field of IDENTITY_FIELDS[entityType]) {
+    const value = String(data[field] ?? "").trim();
+    if (value) params.set(field, value);
+  }
+  return params.toString();
+}
+
 export default function SubmitForm({ systems }: { systems: SystemOption[] }) {
   const router = useRouter();
   const [entityType, setEntityType] = useState<"lens" | "camera">("lens");
@@ -69,7 +87,12 @@ export default function SubmitForm({ systems }: { systems: SystemOption[] }) {
   const [summary, setSummary] = useState("");
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
-  const [duplicates, setDuplicates] = useState<PossibleDuplicate[] | null>(null);
+  const [duplicates, setDuplicates] = useState<PossibleDuplicate[]>([]);
+  // The matches the submitter said theirs is none of. Every one on screen has
+  // to be among them, so only a new match has to be answered for again.
+  const [ruledOut, setRuledOut] = useState<number[]>([]);
+  const warningRef = useRef<HTMLDivElement>(null);
+  const checkRef = useRef<AbortController | null>(null);
   const [result, setResult] = useState<{
     pending: boolean;
     slug?: string;
@@ -77,31 +100,59 @@ export default function SubmitForm({ systems }: { systems: SystemOption[] }) {
   } | null>(null);
 
   const fields = entityType === "lens" ? lensFields : cameraFields;
+  const confirmed = duplicates.length > 0 && duplicates.every((d) => ruledOut.includes(d.id));
+  const query = duplicateQuery(entityType, formData);
+
+  // Warn while the form is being filled in, once typing stops. A failed check
+  // says nothing: the server makes it again on submit.
+  useEffect(() => {
+    const controller = new AbortController();
+    checkRef.current = controller;
+    const timer = setTimeout(
+      async () => {
+        if (!query) {
+          setDuplicates([]);
+          return;
+        }
+        let found: PossibleDuplicate[] = [];
+        try {
+          const res = await fetch(`/api/submissions/duplicates?${query}`, { signal: controller.signal });
+          if (res.ok) found = (await res.json()).possibleDuplicates;
+        } catch {
+          // Superseded by newer input, or offline.
+        }
+        // The matches on screen were for what was typed before, so a failed
+        // check clears them too.
+        if (!controller.signal.aborted) setDuplicates(found);
+      },
+      query ? 400 : 0,
+    );
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [query]);
 
   function handleTypeChange(type: "lens" | "camera") {
     setEntityType(type);
     setFormData({});
     setSummary("");
     setError("");
-    setDuplicates(null);
+    setDuplicates([]);
+    setRuledOut([]);
     setResult(null);
   }
 
   function updateField(name: string, value: unknown) {
     setFormData((prev) => ({ ...prev, [name]: value }));
-    // The possible duplicates were found for the data as it was; changed
-    // data has to be checked again, so "submit it anyway" must not carry it.
-    setDuplicates(null);
+    // Another name may mean another product, which nothing is ruled out for.
+    if (name === "name") setRuledOut([]);
   }
 
-  function handleSubmit(e: React.FormEvent) {
+  async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    submit(false);
-  }
-
-  // notDuplicate: the submitter has seen the possible duplicates and says
-  // this lens is none of them.
-  async function submit(notDuplicate: boolean) {
+    // The answer to this submission replaces a check still on its way.
+    checkRef.current?.abort();
     setError("");
     setSubmitting(true);
 
@@ -113,13 +164,18 @@ export default function SubmitForm({ systems }: { systems: SystemOption[] }) {
           entityType,
           data: formData,
           summary: summary.trim(),
-          notDuplicate,
+          notDuplicateOf: confirmed ? duplicates.map((d) => d.id) : [],
         }),
       });
 
       const data = await res.json();
       if (res.status === 409 && Array.isArray(data.possibleDuplicates)) {
         setDuplicates(data.possibleDuplicates);
+        setError(
+          `This ${entityType} may already be listed. Check the matches under its name, and if yours is none of them, tick the box there and submit again.`,
+        );
+        // Focused after the panel renders, which it may be doing for the first time.
+        requestAnimationFrame(() => warningRef.current?.focus());
         return;
       }
       if (!res.ok) {
@@ -127,7 +183,8 @@ export default function SubmitForm({ systems }: { systems: SystemOption[] }) {
         return;
       }
 
-      setDuplicates(null);
+      setDuplicates([]);
+      setRuledOut([]);
 
       setResult({
         pending: data.pending,
@@ -305,6 +362,24 @@ export default function SubmitForm({ systems }: { systems: SystemOption[] }) {
                 required={"required" in field && field.required}
               />
             )}
+
+            {field.name === "name" && (
+              <>
+                <p role="status" className="sr-only">
+                  {duplicates.length > 0 &&
+                    `This ${entityType} may already be listed. ${duplicates.length} possible match${duplicates.length === 1 ? "" : "es"} below the name.`}
+                </p>
+                {duplicates.length > 0 && (
+                  <DuplicateWarning
+                    ref={warningRef}
+                    entityType={entityType}
+                    duplicates={duplicates}
+                    confirmed={confirmed}
+                    onConfirmedChange={(yes) => setRuledOut(yes ? duplicates.map((d) => d.id) : [])}
+                  />
+                )}
+              </>
+            )}
           </div>
         ))}
       </div>
@@ -335,58 +410,6 @@ export default function SubmitForm({ systems }: { systems: SystemOption[] }) {
         <p role="alert" className="text-sm font-medium text-red-600 dark:text-red-400">
           {error}
         </p>
-      )}
-
-      {duplicates && (
-        <div
-          role="status"
-          className="rounded-lg border border-amber-300 bg-amber-50/60 p-4 dark:border-amber-700/60 dark:bg-amber-950/20"
-        >
-          <h2 className="text-sm font-semibold text-amber-900 dark:text-amber-100">
-            This lens may already be listed
-          </h2>
-          <p className="mt-1 text-sm text-amber-900/90 dark:text-amber-100/90">
-            Each lens has one entry listing every mount it was made for. If
-            yours is one of these on another mount, add your mount to it
-            instead of submitting a new entry.
-          </p>
-          <ul className="mt-3 divide-y divide-amber-200 dark:divide-amber-800/60">
-            {duplicates.map((d) => (
-              <li
-                key={d.slug}
-                className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 py-2 text-sm"
-              >
-                <span className="min-w-0">
-                  <Link
-                    href={`/lenses/${d.slug}`}
-                    className="font-medium text-zinc-900 underline-offset-2 hover:underline dark:text-zinc-100"
-                  >
-                    {d.name}
-                  </Link>
-                  {d.mounts.length > 0 && (
-                    <span className="text-zinc-600 dark:text-zinc-400"> ({d.mounts.join(", ")})</span>
-                  )}
-                </span>
-                <Link
-                  href={`/lenses/${d.slug}#edit`}
-                  className="inline-flex min-h-6 shrink-0 items-center font-medium text-amber-900 underline underline-offset-2 dark:text-amber-100"
-                >
-                  Add your mount
-                </Link>
-              </li>
-            ))}
-          </ul>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="mt-3"
-            disabled={submitting}
-            onClick={() => submit(true)}
-          >
-            It&apos;s a different lens, submit it
-          </Button>
-        </div>
       )}
 
       <Button type="submit" disabled={submitting}>

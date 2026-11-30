@@ -1,5 +1,5 @@
 import { revalidateTag } from "next/cache";
-import { db } from "@/db";
+import { db, type Database } from "@/db";
 import {
   revisions,
   lenses,
@@ -42,10 +42,11 @@ const excludedFields = new Set([
  */
 export async function snapshotEntity(
   entityType: EntityType,
-  entityId: number
+  entityId: number,
+  executor: Pick<Database, "select"> = db,
 ): Promise<Record<string, unknown> | null> {
   const table = entityTables[entityType];
-  const [row] = await db
+  const [row] = await executor
     .select()
     .from(table)
     .where(eq(table.id, entityId))
@@ -60,7 +61,7 @@ export async function snapshotEntity(
   }
   // A lens's mounts are part of what an edit can change, so the history has
   // to record them, though they live in lens_systems rather than on the row.
-  if (entityType === "lens") snapshot.systemIds = await getLensSystemIds(entityId);
+  if (entityType === "lens") snapshot.systemIds = await getLensSystemIds(entityId, executor);
   return snapshot;
 }
 
@@ -98,9 +99,10 @@ export function computeChangedFields(
  */
 async function getNextRevisionNumber(
   entityType: EntityType,
-  entityId: number
+  entityId: number,
+  executor: Pick<Database, "select">,
 ): Promise<number> {
-  const [result] = await db
+  const [result] = await executor
     .select({ maxRev: sql<number>`coalesce(max(${revisions.revisionNumber}), 0)` })
     .from(revisions)
     .where(
@@ -114,37 +116,41 @@ async function getNextRevisionNumber(
 
 /**
  * Create a new revision after an entity has been updated.
- * Call this AFTER the entity update has been applied.
+ * Call this AFTER the entity update has been applied, with its transaction
+ * as `executor` when it was made in one.
  */
-export async function createRevision({
-  entityType,
-  entityId,
-  summary,
-  userId,
-  ipHash,
-  isRevert = false,
-  revertedToRevision,
-  autoPatrol = false,
-}: {
-  entityType: EntityType;
-  entityId: number;
-  summary: string;
-  userId?: number | null;
-  ipHash?: string | null;
-  isRevert?: boolean;
-  revertedToRevision?: number;
-  autoPatrol?: boolean;
-}): Promise<typeof revisions.$inferSelect> {
+export async function createRevision(
+  {
+    entityType,
+    entityId,
+    summary,
+    userId,
+    ipHash,
+    isRevert = false,
+    revertedToRevision,
+    autoPatrol = false,
+  }: {
+    entityType: EntityType;
+    entityId: number;
+    summary: string;
+    userId?: number | null;
+    ipHash?: string | null;
+    isRevert?: boolean;
+    revertedToRevision?: number;
+    autoPatrol?: boolean;
+  },
+  executor: Pick<Database, "select" | "insert" | "update"> = db,
+): Promise<typeof revisions.$inferSelect> {
   // Snapshot the entity's current (post-update) state
-  const data = await snapshotEntity(entityType, entityId);
+  const data = await snapshotEntity(entityType, entityId, executor);
   if (!data) throw new Error(`Entity ${entityType}:${entityId} not found`);
 
-  const revisionNumber = await getNextRevisionNumber(entityType, entityId);
+  const revisionNumber = await getNextRevisionNumber(entityType, entityId, executor);
 
   // Compute changed fields by comparing to the previous revision
   let changedFields: string[] = [];
   if (revisionNumber > 1) {
-    const [prev] = await db
+    const [prev] = await executor
       .select({ data: revisions.data })
       .from(revisions)
       .where(
@@ -163,7 +169,7 @@ export async function createRevision({
     }
   }
 
-  const [revision] = await db
+  const [revision] = await executor
     .insert(revisions)
     .values({
       entityType,
@@ -182,7 +188,7 @@ export async function createRevision({
 
   // Increment user's edit count
   if (userId) {
-    await db
+    await executor
       .update(users)
       .set({ editCount: sql`${users.editCount} + 1` })
       .where(eq(users.id, userId));

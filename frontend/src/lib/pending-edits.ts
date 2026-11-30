@@ -10,7 +10,10 @@ import {
   lensSeries,
   dpreviewLensCandidates,
   dpreviewCameraCandidates,
+  fieldCitations,
+  lensSystems,
 } from "@/db/schema";
+import { applyTake, statedFields, type EntityRecord, type MergeEntityType } from "@/lib/entity-merge";
 import { createRevision, type EntityType } from "@/lib/revisions";
 import { normalizeControlledValue } from "@/lib/controlled-value";
 import { normalizeSensorSize } from "@/lib/sensor-size";
@@ -19,13 +22,15 @@ import { inferCameraBrand } from "@/lib/camera-brand-infer";
 import {
   existingSystemIds,
   extrasAfterPrimaryChange,
+  getLensSystemIds,
   recordMountBaseline,
   syncLensSystems,
 } from "@/lib/lens-systems";
+import { settlePendingEdit } from "@/lib/settle-edit";
 import { isSystemId, parseExtraSystemIds } from "@/lib/system-ids";
 import { sendEditApprovedEmail, sendEditRejectedEmail } from "@/lib/email";
 import { users } from "@/db/schema";
-import { eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 
 const entityTables = {
   lens: lenses,
@@ -53,7 +58,9 @@ export const pathPrefixes: Record<string, string> = {
  */
 export async function notifyEditReviewed(
   edit: typeof pendingEdits.$inferSelect,
-  outcome: { status: "approved"; entityId: number } | { status: "rejected"; reason: string | null },
+  outcome:
+    | { status: "approved"; entityId: number; merged?: boolean }
+    | { status: "rejected"; reason: string | null },
   reviewerId: number,
 ): Promise<void> {
   if (edit.userId === reviewerId) return;
@@ -95,7 +102,7 @@ export async function notifyEditReviewed(
       summary: edit.summary,
     };
     if (outcome.status === "approved") {
-      await sendEditApprovedEmail(base);
+      await sendEditApprovedEmail({ ...base, merged: outcome.merged ?? false });
     } else {
       await sendEditRejectedEmail({ ...base, reason: outcome.reason });
     }
@@ -111,7 +118,7 @@ export type ApprovalResult =
   | { ok: true; entityId: number }
   | {
       ok: false;
-      reason: "no_valid_changes" | "missing_name" | "entity_missing" | "stale_system";
+      reason: "no_valid_changes" | "missing_name" | "entity_missing" | "stale_system" | "already_reviewed";
     };
 
 /**
@@ -156,21 +163,15 @@ export async function syncWatcherCandidate(
 }
 
 /**
- * Apply one pending edit (the "approve" action): re-validates the changes
- * against the field allowlist, creates or updates the entity, writes the
- * revision, marks the edit approved, and revalidates the public page.
- *
- * On "entity_missing" the edit is auto-rejected before returning.
- * Shared by the single-edit route and the bulk approve-all endpoint.
+ * A queued edit's changes, reduced to the fields that may be written and to
+ * the values their vocabularies accept. `entityId` is the row they are meant
+ * for, 0 for a new one. A lens's other mounts come back separately.
  */
-export async function applyPendingEditApproval(
-  edit: typeof pendingEdits.$inferSelect,
-  adminId: number,
-): Promise<ApprovalResult> {
-  const entityType = edit.entityType as EntityType;
-  const table = entityTables[entityType];
-  const rawChanges = edit.changes as Record<string, unknown>;
-
+async function cleanChanges(
+  entityType: EntityType,
+  rawChanges: Record<string, unknown>,
+  entityId: number,
+): Promise<{ changes: Record<string, unknown>; proposedMounts: number[] | null }> {
   // Re-validate changes against the allowed field list (defense in depth)
   const allowedFields: Record<string, string[]> = {
     lens: [
@@ -220,11 +221,11 @@ export async function applyPendingEditApproval(
     (typeof changes.sensorSize === "string" || typeof changes.bodyType === "string")
   ) {
     let megapixels: unknown = changes.megapixels;
-    if (megapixels === undefined && edit.entityId !== 0) {
+    if (megapixels === undefined && entityId !== 0) {
       const [row] = await db
         .select({ megapixels: cameras.megapixels })
         .from(cameras)
-        .where(eq(cameras.id, edit.entityId))
+        .where(eq(cameras.id, entityId))
         .limit(1);
       megapixels = row?.megapixels ?? null;
     }
@@ -249,6 +250,67 @@ export async function applyPendingEditApproval(
     delete changes.systemIds;
   }
 
+  return { changes, proposedMounts };
+}
+
+/** The scraped specs and R2-hosted images a new entry may carry. */
+function submittedMedia(rawChanges: Record<string, unknown>): { specs?: unknown; images?: unknown } {
+  const media: { specs?: unknown; images?: unknown } = {};
+  const specs = rawChanges.specs;
+  if (
+    specs &&
+    typeof specs === "object" &&
+    !Array.isArray(specs) &&
+    Object.values(specs).every((v) => typeof v === "string")
+  ) {
+    media.specs = specs;
+  }
+
+  const images = rawChanges.images;
+  const r2Public = process.env.R2_PUBLIC_URL;
+  if (
+    r2Public &&
+    Array.isArray(images) &&
+    images.length > 0 &&
+    images.every((img) => {
+      if (!img || typeof img !== "object") return false;
+      const { src, alt } = img as { src?: unknown; alt?: unknown };
+      return (
+        typeof src === "string" &&
+        src.startsWith(`${r2Public}/`) &&
+        typeof alt === "string"
+      );
+    })
+  ) {
+    media.images = images;
+  }
+
+  return media;
+}
+
+/**
+ * Apply one pending edit (the "approve" action): re-validates the changes
+ * against the field allowlist, creates or updates the entity, writes the
+ * revision, marks the edit approved, and revalidates the public page.
+ *
+ * The entity, its revision and the edit are written together: an edit someone
+ * else settled meanwhile is "already_reviewed" and changes nothing, and one
+ * whose write fails stays pending.
+ *
+ * On "entity_missing" the edit is auto-rejected before returning.
+ * Shared by the single-edit route and the bulk approve-all endpoint.
+ */
+export async function applyPendingEditApproval(
+  edit: typeof pendingEdits.$inferSelect,
+  adminId: number,
+): Promise<ApprovalResult> {
+  const entityType = edit.entityType as EntityType;
+  const table = entityTables[entityType];
+  const rawChanges = edit.changes as Record<string, unknown>;
+
+  const { changes, proposedMounts: queuedMounts } = await cleanChanges(entityType, rawChanges, edit.entityId);
+  let proposedMounts = queuedMounts;
+
   if (Object.keys(changes).length === 0 && proposedMounts === null) {
     return { ok: false, reason: "no_valid_changes" };
   }
@@ -263,34 +325,7 @@ export async function applyPendingEditApproval(
   // and the CRON_SECRET-protected DPReview watcher write entityId=0 edits;
   // the shape and R2-host checks below are defense in depth.
   if (isNewEntity && (entityType === "lens" || entityType === "camera")) {
-    const specs = rawChanges.specs;
-    if (
-      specs &&
-      typeof specs === "object" &&
-      !Array.isArray(specs) &&
-      Object.values(specs).every((v) => typeof v === "string")
-    ) {
-      changes.specs = specs;
-    }
-
-    const images = rawChanges.images;
-    const r2Public = process.env.R2_PUBLIC_URL;
-    if (
-      r2Public &&
-      Array.isArray(images) &&
-      images.length > 0 &&
-      images.every((img) => {
-        if (!img || typeof img !== "object") return false;
-        const { src, alt } = img as { src?: unknown; alt?: unknown };
-        return (
-          typeof src === "string" &&
-          src.startsWith(`${r2Public}/`) &&
-          typeof alt === "string"
-        );
-      })
-    ) {
-      changes.images = images;
-    }
+    Object.assign(changes, submittedMedia(rawChanges));
   }
 
   /*
@@ -312,15 +347,12 @@ export async function applyPendingEditApproval(
     if (!system) return { ok: false, reason: "stale_system" };
   }
 
-  let targetEntityId: number;
-
+  const insertData: Record<string, unknown> = { ...changes };
   if (isNewEntity) {
-    // Create a new entity
     if (!changes.name) {
       return { ok: false, reason: "missing_name" };
     }
 
-    const insertData: Record<string, unknown> = { ...changes };
     // Ensure required defaults
     if (entityType === "lens") {
       insertData.specs = insertData.specs ?? {};
@@ -335,12 +367,6 @@ export async function applyPendingEditApproval(
       insertData.images = insertData.images ?? [];
       insertData.brand = await inferCameraBrand(String(changes.name));
     }
-
-    const [created] = await db
-      .insert(table)
-      .values(insertData as never)
-      .returning({ id: table.id });
-    targetEntityId = created.id;
   } else {
     // Verify entity still exists
     const [entity] = await db
@@ -351,16 +377,12 @@ export async function applyPendingEditApproval(
 
     if (!entity) {
       // Entity was deleted since the edit was submitted — auto-reject
-      await db
-        .update(pendingEdits)
-        .set({
-          status: "rejected",
-          reviewedByUserId: adminId,
-          reviewedAt: new Date(),
-          rejectReason: "Entity no longer exists",
-        })
-        .where(eq(pendingEdits.id, edit.id));
-      return { ok: false, reason: "entity_missing" };
+      const rejected = await settlePendingEdit(db, edit.id, {
+        status: "rejected",
+        reviewedByUserId: adminId,
+        rejectReason: "Entity no longer exists",
+      });
+      return { ok: false, reason: rejected ? "entity_missing" : "already_reviewed" };
     }
 
     // A new primary mount without a list of the others keeps them and drops
@@ -381,49 +403,54 @@ export async function applyPendingEditApproval(
         );
       }
     }
+  }
 
-    // Apply the update
-    if (Object.keys(changes).length > 0) {
-      await db.update(table).set(changes).where(eq(table.id, edit.entityId));
+  // A mount merged away since the edit was queued is dropped.
+  const mounts = proposedMounts === null ? null : await existingSystemIds(proposedMounts);
+
+  const applied = await db.transaction(async (tx) => {
+    const settled = await settlePendingEdit(tx, edit.id, { status: "approved", reviewedByUserId: adminId });
+    if (!settled) return null;
+
+    let entityId = edit.entityId;
+    if (isNewEntity) {
+      const [created] = await tx
+        .insert(table)
+        .values(insertData as never)
+        .returning({ id: table.id });
+      entityId = created.id;
+    } else if (Object.keys(changes).length > 0) {
+      await tx.update(table).set(changes).where(eq(table.id, entityId));
     }
-    targetEntityId = edit.entityId;
-  }
 
-  let mountsChanged = false;
-  if (proposedMounts !== null) {
-    // Read the primary back rather than trusting the edit: it may not have
-    // touched it. A mount merged away since the edit was queued is dropped.
-    const [row] = await db
-      .select({ systemId: lenses.systemId })
-      .from(lenses)
-      .where(eq(lenses.id, targetEntityId))
-      .limit(1);
-    mountsChanged = await syncLensSystems(
-      targetEntityId,
-      row?.systemId,
-      await existingSystemIds(proposedMounts),
+    let mountsChanged = false;
+    if (mounts !== null) {
+      // Read the primary back rather than trusting the edit: it may not have
+      // touched it.
+      const [row] = await tx
+        .select({ systemId: lenses.systemId })
+        .from(lenses)
+        .where(eq(lenses.id, entityId))
+        .limit(1);
+      mountsChanged = await syncLensSystems(entityId, row?.systemId, mounts, tx);
+    }
+
+    // The revision is the original submitter's.
+    await createRevision(
+      {
+        entityType,
+        entityId,
+        summary: edit.summary,
+        userId: edit.userId,
+        ipHash: edit.ipHash,
+        autoPatrol: true, // Admin-approved edits are auto-patrolled
+      },
+      tx,
     );
-  }
-
-  // Create revision attributed to the original submitter
-  await createRevision({
-    entityType,
-    entityId: targetEntityId,
-    summary: edit.summary,
-    userId: edit.userId,
-    ipHash: edit.ipHash,
-    autoPatrol: true, // Admin-approved edits are auto-patrolled
+    return { entityId, mountsChanged };
   });
-
-  // Mark as approved
-  await db
-    .update(pendingEdits)
-    .set({
-      status: "approved",
-      reviewedByUserId: adminId,
-      reviewedAt: new Date(),
-    })
-    .where(eq(pendingEdits.id, edit.id));
+  if (!applied) return { ok: false, reason: "already_reviewed" };
+  const { entityId: targetEntityId, mountsChanged } = applied;
 
   // The watcher must not propose this product again next week.
   await syncWatcherCandidate(edit, { status: "approved", entityId: targetEntityId });
@@ -449,4 +476,121 @@ export async function applyPendingEditApproval(
   }
 
   return { ok: true, entityId: targetEntityId };
+}
+
+export type SubmissionMerge = {
+  entityType: MergeEntityType;
+  /** The existing entry. */
+  keeper: EntityRecord;
+  /** What was submitted, cleaned as approval would, with no id or slug. */
+  submission: EntityRecord;
+  /** Mounts a lens submission names that the existing lens is not listed for. */
+  newMounts: number[];
+};
+
+type MergeRefusal = "not_a_submission" | "entry_missing" | "entry_merged";
+
+/**
+ * A submission of a new lens or camera beside an entry already in the
+ * catalogue, for a reviewer to choose what the entry takes from it.
+ */
+export async function loadSubmissionMerge(
+  edit: typeof pendingEdits.$inferSelect,
+  intoId: number,
+): Promise<({ ok: true } & SubmissionMerge) | { ok: false; reason: MergeRefusal }> {
+  const entityType = edit.entityType;
+  if (edit.entityId !== 0 || (entityType !== "lens" && entityType !== "camera")) {
+    return { ok: false, reason: "not_a_submission" };
+  }
+  const table = entityTables[entityType];
+  const [keeper] = (await db.select().from(table).where(eq(table.id, intoId)).limit(1)) as EntityRecord[];
+  if (!keeper) return { ok: false, reason: "entry_missing" };
+  if (typeof keeper.mergedIntoId === "number") return { ok: false, reason: "entry_merged" };
+
+  const rawChanges = edit.changes as Record<string, unknown>;
+  // Blanks go first: a cleared megapixel count would otherwise make the
+  // keeper read as a film body when the sensor and body labels are cleaned.
+  const { changes, proposedMounts } = await cleanChanges(entityType, statedFields(rawChanges), intoId);
+  const submission: EntityRecord = { ...changes, ...submittedMedia(rawChanges) };
+
+  // A mount merged away since the submission was queued is not on offer.
+  const named = [submission.systemId, ...(proposedMounts ?? [])].filter(isSystemId);
+  const mounts = await existingSystemIds([...new Set(named)]);
+  if (!mounts.includes(submission.systemId as number)) delete submission.systemId;
+  const listed = entityType === "lens" ? await getLensSystemIds(intoId) : [];
+  const newMounts = entityType === "lens" ? mounts.filter((id) => !listed.includes(id)) : [];
+
+  return { ok: true, entityType, keeper, submission, newMounts };
+}
+
+/**
+ * Settle a submission that turned out to be listed already (the "merge"
+ * action): the existing entry takes the fields in `take`, and the mounts in
+ * `addMounts`, from it. Nothing is created. The revision is the submitter's,
+ * so they are credited for what was kept.
+ */
+export async function applySubmissionMerge(
+  edit: typeof pendingEdits.$inferSelect,
+  { intoId, take, addMounts }: { intoId: number; take: string[]; addMounts: number[] },
+  adminId: number,
+): Promise<
+  | { ok: true; entityId: number; taken: string[] }
+  | { ok: false; reason: MergeRefusal | "nothing_taken" | "already_reviewed" }
+> {
+  const merge = await loadSubmissionMerge(edit, intoId);
+  if (!merge.ok) return merge;
+  const { entityType, keeper, submission } = merge;
+  const { updates, taken } = applyTake(entityType, keeper, submission, take);
+  const mounts = merge.newMounts.filter((id) => addMounts.includes(id));
+  if (taken.length === 0 && mounts.length === 0) return { ok: false, reason: "nothing_taken" };
+
+  if (entityType === "lens") await recordMountBaseline(intoId);
+  const table = entityTables[entityType];
+  const claimed = await db.transaction(async (tx) => {
+    const settled = await settlePendingEdit(tx, edit.id, {
+      status: "approved",
+      entityId: intoId,
+      reviewedByUserId: adminId,
+    });
+    if (!settled) return false;
+
+    if (taken.length > 0) {
+      await tx.update(table).set(updates).where(eq(table.id, intoId));
+      // Each vouched for a value that is no longer there.
+      await tx
+        .delete(fieldCitations)
+        .where(
+          and(
+            eq(fieldCitations.entityType, entityType),
+            eq(fieldCitations.entityId, intoId),
+            inArray(fieldCitations.field, taken),
+          ),
+        );
+    }
+    if (mounts.length > 0) {
+      await tx
+        .insert(lensSystems)
+        .values(mounts.map((systemId) => ({ lensId: intoId, systemId })))
+        .onConflictDoNothing();
+    }
+    await createRevision(
+      {
+        entityType,
+        entityId: intoId,
+        summary: edit.summary,
+        userId: edit.userId,
+        ipHash: edit.ipHash,
+        autoPatrol: true,
+      },
+      tx,
+    );
+    return true;
+  });
+  if (!claimed) return { ok: false, reason: "already_reviewed" };
+
+  await syncWatcherCandidate(edit, { status: "approved", entityId: intoId });
+
+  const scope = mounts.length > 0 || touchesLists(entityType, Object.keys(updates)) ? "lists" : "row";
+  revalidateEntity(entityType, String(keeper.slug), scope);
+  return { ok: true, entityId: intoId, taken };
 }

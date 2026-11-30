@@ -168,7 +168,10 @@ export type EditReviewedEmail = {
   summary: string;
 };
 
-export async function sendEditApprovedEmail(input: EditReviewedEmail): Promise<void> {
+export async function sendEditApprovedEmail(
+  /** merged: a new entry that was already listed, so the reviewer kept parts of it. */
+  input: EditReviewedEmail & { merged: boolean },
+): Promise<void> {
   const base = appUrl();
   const pageUrl = `${base}${input.entityPath}`;
   const historyUrl = `${base}/history/${input.entityType}/${input.entityId}`;
@@ -177,7 +180,11 @@ export async function sendEditApprovedEmail(input: EditReviewedEmail): Promise<v
     subject: `Your edit to ${input.entityName} is live`,
     html: layout(
       `Your edit to ${input.entityName} is live`,
-      paragraph(`Hello ${escapeHtml(input.displayName)}, the change you proposed has been approved and is on the page now, credited to you.`) +
+      paragraph(
+        input.merged
+          ? `Hello ${escapeHtml(input.displayName)}, what you submitted was already in the catalogue, so the details it was missing or had wrong were added to the existing entry, credited to you.`
+          : `Hello ${escapeHtml(input.displayName)}, the change you proposed has been approved and is on the page now, credited to you.`,
+      ) +
         paragraph(`<em>${escapeHtml(input.summary)}</em>`) +
         button(pageUrl, "See the page") +
         small(`The full history of this record is at ${link(historyUrl, historyUrl)}.`) +

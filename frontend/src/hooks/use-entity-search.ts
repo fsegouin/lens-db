@@ -14,6 +14,13 @@ export interface EntitySearchResult {
   raw: Record<string, unknown>;
 }
 
+/** An error response is a failed search, not one that found nothing. */
+async function fetchResults(url: string) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Search failed with ${res.status}`);
+  return res.json();
+}
+
 /**
  * Reusable hook for searching lenses and/or cameras via the API.
  * Used by the comparison search and duplicate flag components.
@@ -39,6 +46,8 @@ export function useEntitySearch({
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<EntitySearchResult[]>([]);
   const [searching, setSearching] = useState(false);
+  // The query the current results answer, to tell "none found" from "not searched yet".
+  const [searchedQuery, setSearchedQuery] = useState("");
   const debounceRef = useRef<ReturnType<typeof setTimeout>>(undefined);
   // Monotonic id so a slow earlier response can't overwrite a newer one
   const searchIdRef = useRef(0);
@@ -61,10 +70,10 @@ export function useEntitySearch({
         const encoded = encodeURIComponent(q);
         const [lensData, cameraData] = await Promise.all([
           types.includes("lens")
-            ? fetch(`/api/lenses?q=${encoded}&cursor=0`).then((r) => r.json())
+            ? fetchResults(`/api/lenses?q=${encoded}&cursor=0`)
             : { items: [] },
           types.includes("camera")
-            ? fetch(`/api/cameras?q=${encoded}&cursor=0`).then((r) => r.json())
+            ? fetchResults(`/api/cameras?q=${encoded}&cursor=0`)
             : { items: [] },
         ]);
 
@@ -103,7 +112,10 @@ export function useEntitySearch({
           )
           .slice(0, maxResults);
 
-        if (searchId === searchIdRef.current) setResults(all);
+        if (searchId === searchIdRef.current) {
+          setResults(all);
+          setSearchedQuery(q);
+        }
       } catch {
         if (searchId === searchIdRef.current) setResults([]);
       } finally {
@@ -115,6 +127,7 @@ export function useEntitySearch({
 
   function handleQueryChange(value: string) {
     setQuery(value);
+    setSearchedQuery("");
     clearTimeout(debounceRef.current);
     debounceRef.current = setTimeout(() => search(value), debounceMs);
   }
@@ -128,5 +141,5 @@ export function useEntitySearch({
     setSearching(false);
   }
 
-  return { query, results, searching, handleQueryChange, setQuery, setResults, reset };
+  return { query, results, searching, searchedQuery, handleQueryChange, setQuery, setResults, reset };
 }

@@ -7,6 +7,8 @@ import {
   mergeSummary,
   mergeableKeys,
   newImages,
+  replacesValue,
+  statedFields,
   takeValue,
 } from "./entity-merge.ts";
 
@@ -161,9 +163,40 @@ describe("takeValue", () => {
     assert.equal(takeValue("camera", "alias", { ...keeper, alias: "Contax 139" }, loser), null);
   });
 
+  test("does not offer another spelling of a known name as an alias", () => {
+    const ae1 = { ...keeper, name: "Canon AE-1" };
+    for (const name of ["canon ae1", "Canon AE 1", "CANON AE-1"]) {
+      assert.equal(takeValue("camera", "alias", ae1, { ...loser, name }), null, name);
+      assert.ok(!defaultTake("camera", ae1, { ...loser, name }).includes("alias"), name);
+    }
+    // A plus sign or another script makes another name, not another spelling.
+    assert.equal(
+      takeValue("camera", "alias", { ...keeper, name: "Lomo LC-A" }, { ...loser, name: "Lomo LC-A+" }),
+      "Lomo LC-A+",
+    );
+    assert.equal(takeValue("camera", "alias", { ...keeper, name: "Zenit" }, { ...loser, name: "Зенит" }), "Зенит");
+  });
+
   test("is a plain copy for every other column and for lenses", () => {
     assert.equal(takeValue("camera", "bodyType", keeper, loser), "SLR");
     assert.equal(takeValue("lens", "name", keeper, loser), "Contax 139");
+  });
+});
+
+describe("statedFields", () => {
+  test("drops what was left blank and keeps zero and false", () => {
+    assert.deepEqual(
+      statedFields({ name: "Nikon D3", megapixels: null, alias: "", isZoom: false, weightG: 0 }),
+      { name: "Nikon D3", isZoom: false, weightG: 0 },
+    );
+  });
+});
+
+describe("replacesValue", () => {
+  test("is true only for a value that would be lost", () => {
+    assert.equal(replacesValue("weightG", 500), true);
+    assert.equal(replacesValue("weightG", null), false);
+    assert.equal(replacesValue("images", [{ src: "a.webp" }]), false);
   });
 });
 

@@ -3,6 +3,7 @@ import { revalidatePath } from "next/cache";
 import { db } from "@/db";
 import { pathPrefixes } from "@/lib/pending-edits";
 import { normalizeControlledValue, refusedValueMessage } from "@/lib/controlled-value";
+import { parseSubmittedValue } from "@/lib/submitted-value";
 import { revalidateEntity, touchesLists } from "@/lib/revalidate-entity";
 import { lenses, cameras, systems, collections, lensSeries, pendingEdits } from "@/db/schema";
 import { requireUserAPI } from "@/lib/user-auth";
@@ -66,15 +67,6 @@ const textFieldSets: Record<EntityType, string[]> = {
   series: ["description"],
 };
 
-// Numeric fields that need Number() coercion
-const numericFields = new Set([
-  "systemId",
-  "focalLengthMin", "focalLengthMax", "apertureMin", "apertureMax",
-  "weightG", "filterSizeMm", "minFocusDistanceM", "maxMagnification",
-  "lensElements", "lensGroups", "diaphragmBlades",
-  "yearIntroduced", "yearDiscontinued", "megapixels",
-]);
-
 export async function POST(request: NextRequest) {
   const token = request.cookies.get("user_session")?.value;
   const authResult = await requireUserAPI(token);
@@ -134,14 +126,9 @@ export async function POST(request: NextRequest) {
   const updates: Record<string, unknown> = {};
   for (const field of allowed) {
     if (changes[field] !== undefined) {
-      let val = changes[field];
-      if (numericFields.has(field)) {
-        val = val != null && val !== "" ? Number(val) : null;
-        if (val !== null && (!Number.isFinite(val))) {
-          return NextResponse.json({ error: `${field} must be a finite number` }, { status: 400 });
-        }
-      }
-      updates[field] = val;
+      const parsed = parseSubmittedValue(field, changes[field]);
+      if (!parsed.ok) return NextResponse.json({ error: parsed.error }, { status: 400 });
+      updates[field] = parsed.value;
     }
   }
 

@@ -12,9 +12,6 @@ import { normalizeName } from "./search.ts";
 
 export type LensKey = { focalMin: number; focalMax: number; aperture: number | null };
 
-/** A listed lens a new submission may be, as the 409 from /api/submissions names it. */
-export type PossibleDuplicate = { name: string; slug: string; mounts: string[] };
-
 // A range is written with a hyphen or, after autocorrect, an en dash.
 const FOCAL = /(\d+(?:\.\d+)?)\s*(?:[-–]\s*(\d+(?:\.\d+)?)\s*)?mm/i;
 // "F/2.8", "f2.8" and "1:2.8" all name the same aperture. A number followed
@@ -23,7 +20,10 @@ const APERTURE = /(?:\bf\s*\/?\s*|\b1\s*:\s*)(\d+(?:\.\d+)?)(?!\d|\.\d|\s*mm)/i;
 
 function positive(value: unknown): number | null {
   const n = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
-  return Number.isFinite(n) && n > 0 ? n : null;
+  // The columns are 32-bit floats, and Postgres refuses to compare one with a
+  // number beyond their range.
+  const stored = Math.fround(n);
+  return Number.isFinite(stored) && stored > 0 ? n : null;
 }
 
 /**

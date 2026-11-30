@@ -14,6 +14,8 @@ import { requireAdminAPI } from "@/lib/admin-auth";
 import { getCurrentUser } from "@/lib/user-auth";
 import { applyPendingEditApproval, notifyEditReviewed } from "@/lib/pending-edits";
 import { systemNamesById } from "@/lib/lens-systems";
+import { mountIdsIn } from "@/lib/system-ids";
+import { possibleDuplicatesOf } from "@/lib/possible-duplicates";
 import { eq, desc, asc, inArray, sql } from "drizzle-orm";
 import { PgColumn } from "drizzle-orm/pg-core";
 
@@ -136,6 +138,8 @@ export async function GET(request: NextRequest) {
     for (const r of rows) if (r.systemId !== r.primary) extraMounts.get(r.lensId)!.push(r.systemId);
   }
 
+  const possibleDuplicates = await possibleDuplicatesOf(items);
+
   const enriched = items.map((item) => {
     const key = `${item.entityType}:${item.entityId}`;
     const row = currentValues[key] ?? {};
@@ -151,16 +155,15 @@ export async function GET(request: NextRequest) {
       entityName: entityNames[key] || "Unknown",
       entitySlug: entitySlugs[key] ?? null,
       current,
+      possibleDuplicates: possibleDuplicates.get(item.id) ?? [],
     };
   });
 
   // Mount ids, proposed or current, are shown by name.
-  const mountIds: number[] = [];
-  for (const edit of enriched) {
-    for (const values of [edit.changes as Record<string, unknown>, edit.current]) {
-      mountIds.push(...[values?.systemId, values?.systemIds].flat().filter((v): v is number => Number.isInteger(v)));
-    }
-  }
+  const mountIds = enriched.flatMap((edit) => [
+    ...mountIdsIn((edit.changes ?? {}) as Record<string, unknown>),
+    ...mountIdsIn(edit.current),
+  ]);
 
   return NextResponse.json({
     systemNames: await systemNamesById(mountIds),
@@ -178,7 +181,8 @@ export const maxDuration = 300;
  * Approves up to `limit` (default 25) pending edits with id > afterId; the
  * client loops passing the returned lastId until it is null. Edits that fail
  * validation stay pending (skipped by the cursor on later batches) and are
- * reported.
+ * reported, and so do new entries that may already be listed: whether to add,
+ * merge or reject one takes a reviewer.
  */
 export async function POST(request: NextRequest) {
   const token = request.cookies.get("user_session")?.value;
@@ -208,11 +212,18 @@ export async function POST(request: NextRequest) {
   const failed: { id: number; reason: string }[] = [];
   for (const edit of batch) {
     try {
+      // One at a time: an edit approved earlier in this run may have added
+      // the entry this one repeats.
+      const [match] = (await possibleDuplicatesOf([edit])).get(edit.id) ?? [];
+      if (match) {
+        failed.push({ id: edit.id, reason: `may already be listed as ${match.name}` });
+        continue;
+      }
       const result = await applyPendingEditApproval(edit, admin.id);
       if (result.ok) {
         approved++;
         await notifyEditReviewed(edit, { status: "approved", entityId: result.entityId }, admin.id);
-      } else {
+      } else if (result.reason !== "already_reviewed") {
         failed.push({ id: edit.id, reason: result.reason });
       }
     } catch (error) {
