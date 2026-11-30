@@ -64,7 +64,7 @@ src/
 │   ├── cameras/                # List ([slug] detail, [slug]/lenses)
 │   ├── collections/            # List ([slug] detail with lens table)
 │   ├── systems/                # List ([slug] detail with lens + camera tables)
-│   ├── search/                 # Global search across lenses, cameras, systems
+│   ├── search/                 # Global search across lenses, cameras, systems, collections, series
 │   ├── compare/                # Comparison page
 │   ├── history/                # Revision history per entity ([entityType]/[entityId])
 │   ├── changes/                # Public recent changes, grouped by day, editors credited
@@ -84,7 +84,8 @@ src/
 │   ├── ImageGallery.tsx        # Client: image grid with lightbox
 │   ├── CameraSizeComparison.tsx # Client: two camera bodies drawn to one scale on /compare
 │   ├── RatingWidget.tsx        # Client: 10-star rating with submit/delete
-│   ├── SearchInput.tsx / HeaderSearch.tsx  # Debounced search inputs
+│   ├── SearchInput.tsx         # Debounced search input
+│   ├── HeaderSearch.tsx / HomeSearch.tsx  # Global search bars, both built on search-typeahead.tsx (fetching and results dropdown)
 │   ├── ViewTracker.tsx         # Client: silent view tracking (sessionStorage dedup)
 │   ├── theme-provider.tsx / theme-toggle.tsx  # Dark mode (next-themes)
 │   ├── admin/                  # Admin components (forms, tables, bulk actions, image upload)

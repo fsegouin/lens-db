@@ -1,108 +1,35 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback } from "react";
-import Link from "next/link";
+import { useRef, useEffect, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import { Search } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Skeleton } from "@/components/ui/skeleton";
 import { useSearch } from "@/components/search-context";
+import { SearchDropdown, useSearchTypeahead } from "@/components/search-typeahead";
 import { trackEvent } from "@/lib/analytics";
+import { onPress } from "@/lib/on-press";
 
-interface SearchResult {
-  id: number;
-  name: string;
-  slug: string;
-}
-
-interface SearchResults {
-  lenses: SearchResult[];
-  cameras: SearchResult[];
-  systems: SearchResult[];
-  collections: SearchResult[];
-  series: SearchResult[];
-}
-
-const SECTIONS: {
-  key: keyof SearchResults;
-  label: string;
-  href: (slug: string) => string;
-}[] = [
-  { key: "lenses", label: "Lenses", href: (s) => `/lenses/${s}` },
-  { key: "cameras", label: "Cameras", href: (s) => `/cameras/${s}` },
-  { key: "systems", label: "Systems", href: (s) => `/systems/${s}` },
-  { key: "collections", label: "Collections", href: (s) => `/collections/${s}` },
-  { key: "series", label: "Series", href: (s) => `/lenses/series/${s}` },
-];
-
-const SECTION_RESULT_TYPE: Record<keyof SearchResults, "lens" | "camera" | "system" | "collection" | "series"> = {
-  lenses: "lens",
-  cameras: "camera",
-  systems: "system",
-  collections: "collection",
-  series: "series",
-};
-
-function useSearchLogic() {
+function useHeaderSearch() {
   const { open, setOpen } = useSearch();
-  const [query, setQuery] = useState("");
-  const [results, setResults] = useState<SearchResults | null>(null);
-  const [loading, setLoading] = useState(false);
-  const debounceRef = useRef<ReturnType<typeof setTimeout>>(undefined);
-  const abortRef = useRef<AbortController | null>(null);
+  const { reset, ...typeahead } = useSearchTypeahead();
+  const { query } = typeahead;
   const router = useRouter();
-
-  useEffect(() => {
-    return () => {
-      clearTimeout(debounceRef.current);
-      abortRef.current?.abort();
-    };
-  }, []);
-
-  const fetchResults = useCallback(async (q: string) => {
-    if (abortRef.current) abortRef.current.abort();
-    if (q.length < 2) {
-      setResults(null);
-      setLoading(false);
-      return;
-    }
-    const controller = new AbortController();
-    abortRef.current = controller;
-    setLoading(true);
-    try {
-      const res = await fetch(
-        `/api/search?q=${encodeURIComponent(q)}`,
-        { signal: controller.signal }
-      );
-      if (res.ok) {
-        setResults(await res.json());
-      }
-    } catch {
-      // aborted or network error
-    } finally {
-      if (!controller.signal.aborted) setLoading(false);
-    }
-  }, []);
-
-  function handleChange(value: string) {
-    setQuery(value);
-    setResults(null);
-    clearTimeout(debounceRef.current);
-    debounceRef.current = setTimeout(() => fetchResults(value.trim()), 300);
-  }
 
   const handleClose = useCallback(() => {
     setOpen(false);
-    setQuery("");
-    setResults(null);
-  }, [setOpen]);
+    reset();
+  }, [setOpen, reset]);
 
-  function handleKeyDown(e: React.KeyboardEvent) {
-    if (e.key === "Escape") {
-      handleClose();
-    } else if (e.key === "Enter" && query.trim()) {
+  // For the whole search area, so Escape also works from a result.
+  function handleEscape(e: React.KeyboardEvent) {
+    if (e.key === "Escape") handleClose();
+  }
+
+  // For the input only: Enter on a result has to follow its link.
+  function handleEnter(e: React.KeyboardEvent) {
+    if (e.key === "Enter" && query.trim()) {
       const q = query.trim();
       trackEvent("search_submit", { query: q, source: "header" });
       handleClose();
@@ -110,99 +37,15 @@ function useSearchLogic() {
     }
   }
 
-  const hasResults =
-    results !== null &&
-    (results.lenses.length > 0 ||
-      results.cameras.length > 0 ||
-      results.systems.length > 0 ||
-      results.collections.length > 0 ||
-      results.series.length > 0);
-  const shouldShowDropdown = query.trim().length >= 2 && (loading || results !== null);
-
-  return {
-    open, setOpen, query, results, loading,
-    hasResults, shouldShowDropdown,
-    handleChange, handleClose, handleKeyDown,
-  };
-}
-
-function SearchDropdown({
-  loading, results, hasResults, query, handleClose,
-}: {
-  loading: boolean;
-  results: SearchResults | null;
-  hasResults: boolean;
-  query: string;
-  handleClose: () => void;
-}) {
-  return (
-    <>
-      {loading && !results && (
-        <div role="status" aria-label="Loading results" className="space-y-2 px-4 py-3">
-          <Skeleton className="h-3.5 w-full" />
-          <Skeleton className="h-3.5 w-2/3" />
-        </div>
-      )}
-
-      {results && !hasResults && (
-        <div role="status" className="px-4 py-3 text-sm text-muted-foreground">
-          No results for &ldquo;{query.trim()}&rdquo;
-        </div>
-      )}
-
-      {hasResults && results &&
-        SECTIONS.map(({ key, label, href }) => {
-          const items = results[key];
-          if (items.length === 0) return null;
-          return (
-            <div key={key}>
-              <div className="border-b border-zinc-100 bg-zinc-50 px-4 py-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:border-zinc-800 dark:bg-zinc-950">
-                {label}
-              </div>
-              {items.map((item) => (
-                <Link
-                  key={item.id}
-                  href={href(item.slug)}
-                  onClick={() => {
-                    trackEvent("search_result_click", {
-                      query: query.trim(),
-                      result_type: SECTION_RESULT_TYPE[key],
-                      result_slug: item.slug,
-                    });
-                    handleClose();
-                  }}
-                  className="block px-4 py-2 text-sm text-zinc-700 transition-colors hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800"
-                >
-                  {item.name}
-                </Link>
-              ))}
-            </div>
-          );
-        })}
-
-      {hasResults && (
-        <Link
-          href={`/search?q=${encodeURIComponent(query.trim())}`}
-          onClick={() => {
-            trackEvent("search_submit", { query: query.trim(), source: "header" });
-            handleClose();
-          }}
-          className="block border-t border-zinc-100 px-4 py-2 text-center text-sm font-medium text-muted-foreground transition-colors hover:bg-zinc-50 dark:border-zinc-800 dark:hover:bg-zinc-800"
-        >
-          View all results
-        </Link>
-      )}
-    </>
-  );
+  return { open, setOpen, ...typeahead, handleClose, handleEscape, handleEnter };
 }
 
 /** Search icon button + mobile overlay */
 export default function HeaderSearch() {
   const {
-    open, setOpen, query, results, loading,
-    hasResults, shouldShowDropdown,
-    handleChange, handleClose, handleKeyDown,
-  } = useSearchLogic();
+    open, setOpen, query, results, loading, shouldShowDropdown,
+    handleChange, handleClose, handleEscape, handleEnter,
+  } = useHeaderSearch();
   const inputRef = useRef<HTMLInputElement>(null);
 
   const handleOpen = useCallback(() => {
@@ -212,16 +55,14 @@ export default function HeaderSearch() {
 
   // Close on click outside (check both mobile overlay and desktop expanded search)
   useEffect(() => {
-    function onClickOutside(e: MouseEvent) {
-      const target = e.target as Node;
+    if (!open) return;
+    return onPress((target) => {
       const searchElements = document.querySelectorAll("[data-search-area]");
       const insideAny = Array.from(searchElements).some((el) => el.contains(target));
       if (!insideAny) {
         handleClose();
       }
-    }
-    if (open) document.addEventListener("mousedown", onClickOutside);
-    return () => document.removeEventListener("mousedown", onClickOutside);
+    });
   }, [open, handleClose]);
 
   // Keyboard shortcut: "/" to open search
@@ -242,7 +83,7 @@ export default function HeaderSearch() {
   }, [open, handleOpen]);
 
   return (
-    <div data-search-area className="relative h-9 w-9">
+    <div data-search-area onKeyDown={handleEscape} className="relative h-9 w-9">
       <AnimatePresence mode="wait" initial={false}>
         {open ? (
           /* Mobile-only full-width overlay — desktop uses HeaderSearchExpanded in nav area */
@@ -252,7 +93,7 @@ export default function HeaderSearch() {
             animate={{ opacity: 1, scale: 1 }}
             exit={{ opacity: 0, scale: 0.95 }}
             transition={{ duration: 0.15 }}
-            className="fixed inset-x-0 top-0 z-50 h-16 border-b border-border bg-background/80 backdrop-blur-xl px-4 sm:px-6 lg:hidden"
+            className="fixed inset-x-0 top-0 z-50 h-16 border-b border-border bg-background px-4 sm:px-6 lg:hidden"
           >
             <div className="relative mx-auto flex h-full max-w-7xl items-center">
               <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
@@ -262,21 +103,20 @@ export default function HeaderSearch() {
                 aria-label="Search"
                 value={query}
                 onChange={(e) => handleChange(e.target.value)}
-                onKeyDown={handleKeyDown}
+                onKeyDown={handleEnter}
                 placeholder="Search lenses, cameras, systems..."
                 className="h-9 w-full pl-9"
               />
 
             {shouldShowDropdown && (
-              <div className="absolute top-full left-0 right-0 z-50 mt-1 max-h-[60vh] overflow-y-auto rounded-lg border border-zinc-200 bg-white shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
-                <SearchDropdown
-                  loading={loading}
-                  results={results}
-                  hasResults={hasResults}
-                  query={query}
-                  handleClose={handleClose}
-                />
-              </div>
+              <SearchDropdown
+                source="header"
+                loading={loading}
+                results={results}
+                query={query}
+                onSelect={handleClose}
+                className="top-full left-0 right-0 z-50"
+              />
             )}
             </div>
           </motion.div>
@@ -301,10 +141,9 @@ export default function HeaderSearch() {
 /** Expanded search bar rendered in the nav area on desktop (replaces nav links) */
 export function HeaderSearchExpanded() {
   const {
-    open, query, results, loading,
-    hasResults, shouldShowDropdown,
-    handleChange, handleClose, handleKeyDown,
-  } = useSearchLogic();
+    open, query, results, loading, shouldShowDropdown,
+    handleChange, handleClose, handleEscape, handleEnter,
+  } = useHeaderSearch();
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -314,7 +153,7 @@ export function HeaderSearchExpanded() {
   }, [open]);
 
   return (
-    <div data-search-area className="relative mx-auto hidden flex-1 px-8 lg:block">
+    <div data-search-area onKeyDown={handleEscape} className="relative mx-auto hidden flex-1 px-8 lg:block">
       <motion.div
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
@@ -329,23 +168,22 @@ export function HeaderSearchExpanded() {
           aria-label="Search"
           value={query}
           onChange={(e) => handleChange(e.target.value)}
-          onKeyDown={handleKeyDown}
+          onKeyDown={handleEnter}
           placeholder="Search lenses, cameras, systems..."
           className="h-9 w-full pl-9"
         />
-      </motion.div>
 
-      {shouldShowDropdown && (
-        <div className="absolute inset-x-0 z-50 mx-auto mt-1 max-h-[60vh] max-w-lg overflow-y-auto rounded-lg border border-zinc-200 bg-white shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
+        {shouldShowDropdown && (
           <SearchDropdown
+            source="header"
             loading={loading}
             results={results}
-            hasResults={hasResults}
             query={query}
-            handleClose={handleClose}
+            onSelect={handleClose}
+            className="inset-x-0 top-full z-50"
           />
-        </div>
-      )}
+        )}
+      </motion.div>
     </div>
   );
 }

@@ -2,7 +2,7 @@ import Link from "next/link";
 import { and, isNull, or } from "drizzle-orm";
 import { unstable_cache } from "next/cache";
 import { db } from "@/db";
-import { cameras, lenses, systems } from "@/db/schema";
+import { cameras, collections, lensSeries, lenses, systems } from "@/db/schema";
 import SearchInput from "@/components/SearchInput";
 import { Badge } from "@/components/ui/badge";
 import { buildNameSearch } from "@/lib/search";
@@ -16,8 +16,10 @@ const searchAll = unstable_cache(
     const cameraAliasWhere = buildNameSearch(cameras.alias, query);
     const systemNameWhere = buildNameSearch(systems.name, query);
     const systemMfrWhere = buildNameSearch(systems.manufacturer, query);
+    const collectionWhere = buildNameSearch(collections.name, query);
+    const seriesWhere = buildNameSearch(lensSeries.name, query);
 
-    const [lensResults, cameraResults, systemResults] = await Promise.all([
+    const [lensResults, cameraResults, systemResults, collectionResults, seriesResults] = await Promise.all([
       lensWhere.length > 0
         ? db.select().from(lenses).where(and(...lensWhere, isNull(lenses.mergedIntoId))).limit(20)
         : [],
@@ -48,24 +50,39 @@ const searchAll = unstable_cache(
             )
             .limit(20)
         : [],
+      collectionWhere.length > 0
+        ? db
+            .select({ id: collections.id, name: collections.name, slug: collections.slug })
+            .from(collections)
+            .where(and(...collectionWhere))
+            .limit(20)
+        : [],
+      seriesWhere.length > 0
+        ? db
+            .select({ id: lensSeries.id, name: lensSeries.name, slug: lensSeries.slug })
+            .from(lensSeries)
+            .where(and(...seriesWhere))
+            .limit(20)
+        : [],
     ]);
 
-    return { lensResults, cameraResults, systemResults };
+    return { lensResults, cameraResults, systemResults, collectionResults, seriesResults };
   },
-  ["search-page"],
+  // Cached results survive deployments, so a change to their shape needs a new key.
+  ["search-page-v2"],
   { revalidate: 3600, tags: ["lenses", "cameras"] }
 );
 
 export const metadata = {
   title: "Search",
-  description: "Search across all lenses, cameras, and systems.",
+  description: "Search across all lenses, cameras, systems, collections, and series.",
   // A results page for an arbitrary query is not a page we want indexed;
   // the entity pages it links to are.
   robots: { index: false, follow: true },
 };
 
 type SearchParams = Promise<{
-  q?: string;
+  q?: string | string[];
 }>;
 
 export default async function SearchPage({
@@ -73,12 +90,14 @@ export default async function SearchPage({
 }: {
   searchParams: SearchParams;
 }) {
-  const params = await searchParams;
-  const query = params.q?.trim();
+  const { q } = await searchParams;
+  const query = (Array.isArray(q) ? q[0] : q)?.trim();
 
   let lensResults: (typeof lenses.$inferSelect)[] = [];
   let cameraResults: (typeof cameras.$inferSelect)[] = [];
   let systemResults: (typeof systems.$inferSelect)[] = [];
+  let collectionResults: { id: number; name: string; slug: string }[] = [];
+  let seriesResults: { id: number; name: string; slug: string }[] = [];
 
   if (query && query.length >= 2) {
     try {
@@ -86,19 +105,22 @@ export default async function SearchPage({
       lensResults = results.lensResults;
       cameraResults = results.cameraResults;
       systemResults = results.systemResults;
+      collectionResults = results.collectionResults;
+      seriesResults = results.seriesResults;
     } catch {
       // DB not connected
     }
   }
 
-  const hasResults = lensResults.length > 0 || cameraResults.length > 0 || systemResults.length > 0;
+  const hasResults = [lensResults, cameraResults, systemResults, collectionResults, seriesResults]
+    .some((results) => results.length > 0);
 
   return (
     <div className="space-y-8">
       <div>
         <h1 className="text-3xl font-bold text-zinc-900 dark:text-zinc-100">Search</h1>
         <p className="mt-2 text-muted-foreground">
-          Search across all lenses, cameras, and systems.
+          Search across all lenses, cameras, systems, collections, and series.
         </p>
       </div>
 
@@ -166,6 +188,44 @@ export default async function SearchPage({
                 className="rounded-lg border border-zinc-200 p-3 text-sm transition-all hover:shadow-sm dark:border-zinc-800"
               >
                 {camera.name}
+              </Link>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {collectionResults.length > 0 && (
+        <section>
+          <h2 className="mb-4 flex items-center gap-2 text-xl font-semibold text-zinc-900 dark:text-zinc-100">
+            Collections <Badge variant="secondary">{collectionResults.length}</Badge>
+          </h2>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {collectionResults.map((collection) => (
+              <Link
+                key={collection.id}
+                href={`/collections/${collection.slug}`}
+                className="rounded-lg border border-zinc-200 p-3 text-sm transition-all hover:shadow-sm dark:border-zinc-800"
+              >
+                {collection.name}
+              </Link>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {seriesResults.length > 0 && (
+        <section>
+          <h2 className="mb-4 flex items-center gap-2 text-xl font-semibold text-zinc-900 dark:text-zinc-100">
+            Series <Badge variant="secondary">{seriesResults.length}</Badge>
+          </h2>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {seriesResults.map((series) => (
+              <Link
+                key={series.id}
+                href={`/lenses/series/${series.slug}`}
+                className="rounded-lg border border-zinc-200 p-3 text-sm transition-all hover:shadow-sm dark:border-zinc-800"
+              >
+                {series.name}
               </Link>
             ))}
           </div>

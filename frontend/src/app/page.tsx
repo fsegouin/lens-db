@@ -3,7 +3,8 @@ import { unstable_cache } from "next/cache";
 import { db } from "@/db";
 import { cameras, collections, lenses, lensSystems, systems } from "@/db/schema";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
-import { Aperture, Camera, Layers, BookOpen, Search } from "lucide-react";
+import { Aperture, Camera, Layers, BookOpen } from "lucide-react";
+import HomeSearch from "@/components/HomeSearch";
 import JsonLd from "@/components/JsonLd";
 import StartKitLink from "@/components/StartKitLink";
 import { siteJsonLd } from "@/lib/jsonld";
@@ -122,37 +123,7 @@ export default async function Home() {
             {counts.systems} mounts: what fits what, when it was made, and
             what it sells for used.
           </p>
-          {/* A plain GET form: works before JavaScript loads, and gives
-              crawlers a real search endpoint to follow. */}
-          <form
-            action="/search"
-            method="get"
-            role="search"
-            className="mx-auto flex max-w-xl items-center gap-2"
-          >
-            <label htmlFor="hero-search" className="sr-only">
-              Search lenses, cameras and mounts
-            </label>
-            <div className="relative flex-1">
-              <Search
-                className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted-foreground"
-                aria-hidden="true"
-              />
-              <input
-                id="hero-search"
-                name="q"
-                type="search"
-                placeholder="Try “Summicron 35”, “Nikon F3” or “Micro Four Thirds”"
-                className="h-11 w-full rounded-lg border border-border bg-background pr-3 pl-9 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              />
-            </div>
-            <button
-              type="submit"
-              className="inline-flex h-11 items-center justify-center rounded-lg bg-primary px-5 text-sm font-medium text-primary-foreground transition-all hover:bg-primary/80"
-            >
-              Search
-            </button>
-          </form>
+          <HomeSearch />
           <div className="flex flex-wrap justify-center gap-3 pt-1">
             <Link
               href="/lenses"
