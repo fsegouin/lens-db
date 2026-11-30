@@ -1,5 +1,7 @@
-import { describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { PGlite } from "@electric-sql/pglite";
+import { sql } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { buildSearchPatterns } from "../../../mcp-server/src/search.ts";
 import { lenses } from "../db/schema.ts";
@@ -7,8 +9,10 @@ import {
   brandKey,
   buildBrandMatch,
   buildNameMatchers,
+  buildNameRank,
   buildNameSearch,
   matchesNormalizedName,
+  nameKey,
   normalizeName,
 } from "./search.ts";
 
@@ -212,5 +216,107 @@ describe("the brand filter", () => {
     const query = new PgDialect().sqlToQuery(buildBrandMatch(lenses.brand, "Voigtländer"));
     assert.match(query.sql, /^lower\(translate\(/);
     assert.equal(query.params.at(-1), "voigtlander");
+  });
+});
+
+describe("the name rank", () => {
+  const dialect = new PgDialect();
+  const names = sql`array[${lenses.name}]`;
+
+  it("reduces names to one key however they are punctuated", () => {
+    assert.equal(nameKey("Canon AE-1"), "canonae1");
+    assert.equal(nameKey("canon ae1"), nameKey("Canon AE 1"));
+    assert.equal(nameKey("Voigtländer Bessa R2"), "voigtlanderbessar2");
+    assert.equal(nameKey(" -/ "), "");
+  });
+
+  it("keeps two numbers apart, so a variant still starts with its model", () => {
+    assert.equal(nameKey("Leica M6 0.85"), "leicam6 085");
+    assert.equal(nameKey("Helios 44-2"), "helios44 2");
+    assert.equal(nameKey("f/1.4"), nameKey("F1.4"));
+    const model = nameKey("leica m6");
+    const variant = nameKey("Leica M6 0.85");
+    assert.ok(variant.startsWith(model));
+    assert.doesNotMatch(variant.slice(model.length), /^[0-9]/);
+  });
+
+  it("compares names to the query's key, with and without the brand", () => {
+    const { sql: text, params } = dialect.sqlToQuery(buildNameRank(lenses.brand, names, "Leica M6"));
+    assert.ok(params.includes("leicam6"));
+    assert.match(text, /starts_with\(/);
+    assert.match(text, /unnest\(array\["lenses"\."name"\]\)/);
+  });
+
+  it("keeps a query ending in a digit from starting a longer number", () => {
+    const guard = /!~ '\[0-9\]'/;
+    assert.match(dialect.sqlToQuery(buildNameRank(lenses.brand, names, "m6")).sql, guard);
+    assert.doesNotMatch(dialect.sqlToQuery(buildNameRank(lenses.brand, names, "nikon f")).sql, guard);
+  });
+
+  it("drops names with no letters or digits before comparing", () => {
+    const { sql: text } = dialect.sqlToQuery(buildNameRank(lenses.brand, names, "Pentax"));
+    assert.match(text, /as keyed\s+where n <> ''/);
+  });
+
+  it("ranks every row alike when the query has no letters or digits", () => {
+    assert.equal(dialect.sqlToQuery(buildNameRank(lenses.brand, names, "--")).sql, "2");
+  });
+});
+
+describe("the name rank, run in Postgres", () => {
+  // The rank is SQL, so only running it shows the order it gives.
+  const dialect = new PgDialect();
+  const db = new PGlite();
+  const ROWS: [string, string | null][] = [
+    ["Leica M6", "Leica"],
+    ["Leica M6 TTL", "Leica"],
+    ["Leica M6 0.85", "Leica"],
+    ["Mamiya M645", "Mamiya"],
+    ["Summicron 50mm f/2", "Leica"],
+    ["Canon AE-1", "Canon"],
+    ["Canon AE-1 PROGRAM", "Canon"],
+    ["Helios-44-2 58mm F/2", null],
+    ["ニッコール", "Nikon"],
+  ];
+
+  before(async () => {
+    await db.exec("create table lenses (name text not null, brand text)");
+    for (const [name, brand] of ROWS) {
+      await db.query("insert into lenses (name, brand) values ($1, $2)", [name, brand]);
+    }
+  });
+  after(() => db.close());
+
+  async function ranks(query: string): Promise<Record<string, number>> {
+    const rank = buildNameRank(lenses.brand, sql`array[${lenses.name}]`, query);
+    const { sql: text, params } = dialect.sqlToQuery(
+      sql`select ${lenses.name} as name, ${rank} as rank from ${lenses}`,
+    );
+    const { rows } = await db.query<{ name: string; rank: number }>(text, params);
+    return Object.fromEntries(rows.map((row) => [row.name, row.rank]));
+  }
+
+  it("puts the model itself first, with or without its brand", async () => {
+    for (const query of ["leica m6", "m6", "Leica M6"]) {
+      assert.equal((await ranks(query))["Leica M6"], 0, query);
+    }
+    assert.equal((await ranks("canon ae1"))["Canon AE-1"], 0);
+    assert.equal((await ranks("leica summicron 50mm f/2"))["Summicron 50mm f/2"], 0);
+  });
+
+  it("ranks a model's variants as starting with it, a second number included", async () => {
+    const m6 = await ranks("leica m6");
+    assert.equal(m6["Leica M6 TTL"], 1);
+    assert.equal(m6["Leica M6 0.85"], 1);
+    assert.equal((await ranks("canon ae1"))["Canon AE-1 PROGRAM"], 1);
+    assert.equal((await ranks("helios 44"))["Helios-44-2 58mm F/2"], 1);
+  });
+
+  it("does not let a query ending in a digit start a longer number", async () => {
+    assert.equal((await ranks("m6"))["Mamiya M645"], 2);
+  });
+
+  it("does not rank a name with no letters or digits as the brand itself", async () => {
+    assert.equal((await ranks("nikon"))["ニッコール"], 2);
   });
 });

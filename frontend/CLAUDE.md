@@ -11,7 +11,7 @@ pnpm db:migrate       # Apply Drizzle migrations (drizzle-kit migrate)
 pnpm build            # Production build (runs db:migrate first)
 pnpm start            # Start production server
 pnpm lint             # ESLint (next/core-web-vitals + typescript)
-pnpm test             # node:test suites (src/**/*.test.ts and scripts/**/*.test.mjs), no database needed
+pnpm test             # node:test suites (src/**/*.test.ts and scripts/**/*.test.mjs), no database server needed (SQL that must be run, like the search rank, runs on in-process PGlite)
 pnpm front-views      # Pick size-comparison front views (dry run; add --slug <slug>, --apply, --force). Also runs from the repo root
 ```
 
@@ -217,6 +217,7 @@ All API routes return JSON. Error responses: 400 (validation), 401 (auth), 409 (
 - Regex-based word matching (`src/lib/search.ts`): every query token must match, so more words narrow the result
 - Punctuation separates rather than disappears, accents fold to ASCII, and a token starting with a digit may not continue a longer number (`35` misses `135mm`, but `617` finds `GX617`)
 - Max 10 search words per query, query trimmed to 200 chars
+- Matching decides what comes back, not its order. The partner search orders by `buildNameRank` (a name that is the query, with or without the brand, then one that starts with it, then the rest) before view counts, so a model is not buried under its special editions; `src/lib/search.test.ts` runs that SQL on PGlite to pin the order
 - Two matchers must agree: `buildNameSearch` (Postgres, used by the list and search pages) and `buildNameMatchers` (in-process, used by the typeahead's cached index). `src/lib/search.test.ts` pins that parity, and `mcp-server/src/search.ts` is a deliberate duplicate kept in sync by the same suite.
 
 ### Client Components

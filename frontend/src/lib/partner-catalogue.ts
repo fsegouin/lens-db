@@ -1,7 +1,7 @@
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { cameras, kitItems, lenses, lensSystems, systems } from "@/db/schema";
-import { buildBrandMatch, buildNameSearch } from "@/lib/search";
+import { buildBrandMatch, buildNameRank, buildNameSearch } from "@/lib/search";
 import {
   partnerCamera,
   partnerLens,
@@ -137,10 +137,14 @@ async function currentRows<T extends { id: number; mergedIntoId: number | null }
   return out;
 }
 
+/** A camera's other names, one per entry: they are stored as "A, B" or "A / B". */
+const CAMERA_NAMES = sql`array_prepend(${cameras.name}, regexp_split_to_array(coalesce(${cameras.alias}, ''), ${String.raw`\s*,\s*|\s+/\s+`}))`;
+
 /**
- * Lenses and cameras matching a search, the most viewed first. Every word
- * has to appear in the brand or the name, in any order; a camera's other
- * names count too.
+ * Lenses and cameras matching a search. Every word has to appear in the brand
+ * or the name, in any order; a camera's other names count too. The closest
+ * names come first (buildNameRank), so a model is never buried under its
+ * special editions, and the most viewed lead within each tier.
  */
 export async function searchCatalogue(request: SearchRequest): Promise<PartnerItem[]> {
   const lensMatch = buildNameSearch(sql`concat_ws(' ', ${lenses.brand}, ${lenses.name})`, request.q);
@@ -150,12 +154,14 @@ export async function searchCatalogue(request: SearchRequest): Promise<PartnerIt
   );
   // A query of punctuation alone has no words to match.
   if (lensMatch.length === 0) return [];
+  const lensRank = buildNameRank(lenses.brand, sql`array[${lenses.name}]`, request.q);
+  const cameraRank = buildNameRank(cameras.brand, CAMERA_NAMES, request.q);
 
   const wants = (type: EntityType) => request.type === null || request.type === type;
   const [lensRows, cameraRows] = await Promise.all([
     wants("lens")
       ? db
-          .select(LENS_COLUMNS)
+          .select({ ...LENS_COLUMNS, rank: lensRank })
           .from(lenses)
           .where(
             and(
@@ -164,12 +170,12 @@ export async function searchCatalogue(request: SearchRequest): Promise<PartnerIt
               request.brand ? buildBrandMatch(lenses.brand, request.brand) : undefined,
             ),
           )
-          .orderBy(sql`${lenses.viewCount} desc nulls last`, asc(lenses.name))
+          .orderBy(asc(lensRank), sql`${lenses.viewCount} desc nulls last`, asc(lenses.name))
           .limit(request.limit)
       : [],
     wants("camera")
       ? db
-          .select(CAMERA_COLUMNS)
+          .select({ ...CAMERA_COLUMNS, rank: cameraRank })
           .from(cameras)
           .where(
             and(
@@ -178,7 +184,7 @@ export async function searchCatalogue(request: SearchRequest): Promise<PartnerIt
               request.brand ? buildBrandMatch(cameras.brand, request.brand) : undefined,
             ),
           )
-          .orderBy(sql`${cameras.viewCount} desc nulls last`, asc(cameras.name))
+          .orderBy(asc(cameraRank), sql`${cameras.viewCount} desc nulls last`, asc(cameras.name))
           .limit(request.limit)
       : [],
   ]);
@@ -188,9 +194,9 @@ export async function searchCatalogue(request: SearchRequest): Promise<PartnerIt
     shapeCameras(cameraRows),
   ]);
   const ranked = [
-    ...lensRows.map((r) => ({ views: r.viewCount ?? 0, item: lensObjects.get(r.id) as PartnerItem })),
-    ...cameraRows.map((r) => ({ views: r.viewCount ?? 0, item: cameraObjects.get(r.id) as PartnerItem })),
-  ].sort((a, b) => b.views - a.views || a.item.name.localeCompare(b.item.name));
+    ...lensRows.map((r) => ({ rank: r.rank, views: r.viewCount ?? 0, item: lensObjects.get(r.id) as PartnerItem })),
+    ...cameraRows.map((r) => ({ rank: r.rank, views: r.viewCount ?? 0, item: cameraObjects.get(r.id) as PartnerItem })),
+  ].sort((a, b) => a.rank - b.rank || b.views - a.views || a.item.name.localeCompare(b.item.name));
   return ranked.slice(0, request.limit).map((r) => r.item);
 }
 
